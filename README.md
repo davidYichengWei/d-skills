@@ -8,14 +8,18 @@
 
 ## 快速安装 / Quick Install
 
-### 方式一：一键同步到四端 Agent（推荐）
+### 方式一：交互向导 / 一键同步到多端 Agent（推荐）
 
 ```bash
 git clone https://github.com/davidYichengWei/d-skills.git ~/tools/d-skills
 cd ~/tools/d-skills
-./install.sh --list     # 先按分组浏览全部 34 个 skill
-./install.sh            # 默认安装全量到四端（若已有本地配置则自动按配置安装）
+./install.sh            # 首次在终端运行自动进入 3 步交互向导；之后复用已保存配置静默同步
 ```
+
+首次交互向导会：
+1. **自动探测本机已安装的 Agent**（Claude Code / Codex / Antigravity / Cursor）并预勾选，不污染未安装 Agent 的目录；
+2. **按场景选技能范围**（推荐开发套装——检测到 T3 Code 时自动纳入 `t3` 组 / 全量 7 组 / 自定义分组并可选单项微调）；
+3. **展示安装摘要、冲突与清理提醒**，确认后同步并保存配置到 `~/.config/d-skills/config.json`。
 
 安装目标目录（每个目录维护独立的 `.d-skills-manifest.json`，改小清单重跑会自动清理不再选中的 `d-skills` 技能，**绝不触碰**你从其他来源安装的 skill）：
 - **Claude Code**：`~/.claude/skills/`
@@ -23,17 +27,16 @@ cd ~/tools/d-skills
 - **Antigravity**：`~/.gemini/config/skills/`
 - **Cursor**：`~/.cursor/skills/`
 
-### 按分组 / 单 Skill 选择性安装与配置文件
+### 选择性安装、配置文件与非交互用法
 
 ```bash
-# 按分组安装（如纯开发机：工程核心 + 代码理解 + 对话手势）
-./install.sh --group core,code-intel,shortcuts
+./install.sh -i                                    # 重新打开交互向导（自动带入当前配置）
+./install.sh --list                                # 按 7 个分组浏览全部 34 个 skill
+./install.sh --update                              # 一键 git pull --ff-only 并按已保存配置重装（零 hook 侵入）
+./install.sh -y                                    # 跳过交互向导，按默认或已有配置直接执行（脚本/CI 适用）
 
-# 分组 + 单项增删混用，并保存为本机默认配置（~/.config/d-skills/config.json）
+# 按分组 / 单项命令行安装，并保存为本机默认配置（~/.config/d-skills/config.json）
 ./install.sh --group core,code-intel,shortcuts --include uiux-taste --exclude formal-verification --save-config
-
-# 以后随时一键拉取远端更新并按已保存配置重装（零 hook 侵入）
-./install.sh --update
 
 # 其他常用选项
 ./install.sh --agents claude,codex                 # 只装到指定 Agent
