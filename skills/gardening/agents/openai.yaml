@@ -1,0 +1,6 @@
+interface:
+  display_name: "gardening"
+  short_description: "对一个仓库做一轮整理：拔掉会反复长回来的杂草并写成规则。"
+
+policy:
+  allow_implicit_invocation: false

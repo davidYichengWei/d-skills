@@ -1,0 +1,6 @@
+interface:
+  display_name: "what-changed"
+  short_description: "带用户走一遍一份代码改动：每个文件改了什么、为什么要改、是否都必要。"
+
+policy:
+  allow_implicit_invocation: false

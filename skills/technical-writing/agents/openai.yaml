@@ -1,0 +1,6 @@
+interface:
+  display_name: "technical-writing"
+  short_description: "撰写、改写或审阅技术内容，明确读者、事实边界与表达方式。"
+
+policy:
+  allow_implicit_invocation: true

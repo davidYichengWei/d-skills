@@ -1,0 +1,6 @@
+interface:
+  display_name: "t3-council"
+  short_description: "只读多模型方案议事、比选互审与疑难联合会诊。"
+
+policy:
+  allow_implicit_invocation: false

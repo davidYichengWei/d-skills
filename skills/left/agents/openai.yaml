@@ -1,0 +1,6 @@
+interface:
+  display_name: "left"
+  short_description: "回顾这次对话，列出没做完、被遗漏或值得做的事。"
+
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,6 @@
+interface:
+  display_name: "t3-impl"
+  short_description: "将已定方案交给指定模型（默认实现角色）在当前工作区落地并自测。"
+
+policy:
+  allow_implicit_invocation: false

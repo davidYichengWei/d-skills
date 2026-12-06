@@ -1,0 +1,6 @@
+interface:
+  display_name: "ship"
+  short_description: "提交并推送当前 agent 自己的全部改动，再按仓库约定安装、打 tag 或发版。"
+
+policy:
+  allow_implicit_invocation: false

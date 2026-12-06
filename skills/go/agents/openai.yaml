@@ -1,0 +1,6 @@
+interface:
+  display_name: "go"
+  short_description: "同意上一条回复里的推荐，按它执行，只汇报结果。"
+
+policy:
+  allow_implicit_invocation: false

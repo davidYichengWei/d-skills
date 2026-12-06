@@ -1,0 +1,6 @@
+interface:
+  display_name: "wait-what"
+  short_description: "把上一条没讲明白的输出重新讲一遍。"
+
+policy:
+  allow_implicit_invocation: false

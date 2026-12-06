@@ -1,0 +1,6 @@
+interface:
+  display_name: "handoff"
+  short_description: "把当前会话压缩成一份交接文档，交给另一个 agent 接手继续。"
+
+policy:
+  allow_implicit_invocation: false

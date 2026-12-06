@@ -1,0 +1,6 @@
+interface:
+  display_name: "d-mode"
+  short_description: "在 T3 Code 中作为多模型协作总入口，按任务类型与仓库惯例组合议事、实现、全员验收与交付。"
+
+policy:
+  allow_implicit_invocation: false

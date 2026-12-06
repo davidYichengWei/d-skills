@@ -1,0 +1,4 @@
+interface:
+  display_name: "技术文章协作写作"
+  short_description: "从技术想法出发共同提炼观点，逐节讨论与写作，用图文和交互讲清机制"
+  default_prompt: "用 $technical-article-writing 与我一起打磨这个技术选题，先讨论观点和提纲，再逐节写作。"

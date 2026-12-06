@@ -1,0 +1,6 @@
+interface:
+  display_name: "ui-verify"
+  short_description: "为 Web 控制台/看板创建或维护项目级真实浏览器验证技能（verify-<app>），内置真实快照、凭据隔离、离线 reset 与黑盒走查对接。"
+
+policy:
+  allow_implicit_invocation: false

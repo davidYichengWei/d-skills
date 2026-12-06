@@ -1,0 +1,6 @@
+interface:
+  display_name: "rethink"
+  short_description: "先质疑问题真伪并对齐目标，再从零重想并回撞现状基线给出可验证建议。"
+
+policy:
+  allow_implicit_invocation: false

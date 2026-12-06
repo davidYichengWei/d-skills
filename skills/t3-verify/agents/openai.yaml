@@ -1,0 +1,6 @@
+interface:
+  display_name: "t3-verify"
+  short_description: "先实跑产出 Proof 证据包，再派多模型并行审 Proof 与实证打假。"
+
+policy:
+  allow_implicit_invocation: false

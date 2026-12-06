@@ -1,0 +1,6 @@
+interface:
+  display_name: "uiux-taste"
+  short_description: "做、改或评审界面时使用，改动再小也用：先读用户的品味判例，按密度与用色预算做，交付前看真实渲染；新页面或首屏重排再走完整对齐流程。"
+
+policy:
+  allow_implicit_invocation: true

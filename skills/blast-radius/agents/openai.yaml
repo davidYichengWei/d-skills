@@ -1,0 +1,6 @@
+interface:
+  display_name: "blast-radius"
+  short_description: "评估改动在 grep 之外的破坏面，或核实未复现问题 / CR 意见在生产配置下能否走到（用户显式调用 /blast-radius 时使用）。"
+
+policy:
+  allow_implicit_invocation: false

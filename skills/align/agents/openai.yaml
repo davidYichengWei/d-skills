@@ -1,0 +1,6 @@
+interface:
+  display_name: "align"
+  short_description: "复述用户的目标和要解决的问题，确认理解没有偏。"
+
+policy:
+  allow_implicit_invocation: false

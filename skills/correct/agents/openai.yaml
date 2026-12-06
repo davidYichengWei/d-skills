@@ -1,0 +1,3 @@
+interface:
+  display_name: "correct"
+  short_description: "纠正 agent 犯的错、补齐缺的能力、让多 agent 协作少返工：按代码、lint/CI、测试、工具、指令、知识库的优先级提出修复项；当前仓直接修，其余项用户回一次 OK 后修别的仓、提 issue、请用户开通或上报知识库。"
