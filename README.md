@@ -1,8 +1,8 @@
 # d-skills
 
-> A curated collection of **34 battle-tested Agent Skills** for multi-model orchestration, high-taste engineering, TLA+ formal verification, UI/UX calibration, code archeology, technical writing, and real-world research — compatible with **Claude Code**, **Codex**, **Antigravity**, and **Cursor**.
+> A curated collection of **34 battle-tested Agent Skills** organized into **7 modular groups** — covering high-taste engineering, T3 multi-model orchestration, TLA+ formal verification, code archeology, UI/UX calibration, technical writing, workflow shortcuts, and real-world research — compatible with **Claude Code**, **Codex**, **Antigravity**, and **Cursor**.
 
-一套经过大量真实工程与调研打磨的 **34 个 Agent Skills**，覆盖 T3 多模型协作编排、单 Agent 工程品味底座、TLA+ 形式化验证、界面品味与黑盒体验走查、代码考古、技术写作、社媒一手调研以及高频交互手势，开箱适配 **Claude Code、Codex、Antigravity、Cursor**。
+一套经过大量真实工程与调研打磨的 **34 个 Agent Skills**，按装机场景拆为 **7 个可选分组**（见单一事实源 [`catalog.json`](catalog.json)），支持按组、按单个 skill 或通过本地配置文件选择性同步，开箱适配 **Claude Code、Codex、Antigravity、Cursor**，纯文件同步、零侵入全局配置或 hook。
 
 ---
 
@@ -13,29 +13,51 @@
 ```bash
 git clone https://github.com/davidYichengWei/d-skills.git ~/tools/d-skills
 cd ~/tools/d-skills
-./install.sh
+./install.sh --list     # 先按分组浏览全部 34 个 skill
+./install.sh            # 默认安装全量到四端（若已有本地配置则自动按配置安装）
 ```
 
-安装目标目录（每个目录维护独立的 `.d-skills-manifest.json`，只清理 `d-skills` 自己管理的技能，**绝不触碰**你从其他来源安装的 skill）：
+安装目标目录（每个目录维护独立的 `.d-skills-manifest.json`，改小清单重跑会自动清理不再选中的 `d-skills` 技能，**绝不触碰**你从其他来源安装的 skill）：
 - **Claude Code**：`~/.claude/skills/`
 - **Codex**：`~/.codex/skills/`
 - **Antigravity**：`~/.gemini/config/skills/`
 - **Cursor**：`~/.cursor/skills/`
 
-常用选项：
+### 按分组 / 单 Skill 选择性安装与配置文件
 
 ```bash
+# 按分组安装（如纯开发机：工程核心 + 代码理解 + 对话手势）
+./install.sh --group core,code-intel,shortcuts
+
+# 分组 + 单项增删混用，并保存为本机默认配置（~/.config/d-skills/config.json）
+./install.sh --group core,code-intel,shortcuts --include uiux-taste --exclude formal-verification --save-config
+
+# 以后随时一键拉取远端更新并按已保存配置重装（零 hook 侵入）
+./install.sh --update
+
+# 其他常用选项
 ./install.sh --agents claude,codex                 # 只装到指定 Agent
-./install.sh --only t-mode,why,blast-radius        # 只装指定 skill
-./install.sh --exclude social-intel                # 排除某个 skill（如无桌面环境的 Linux 服务器）
+./install.sh --only t-mode,why,blast-radius        # 只装精确指定的单个 skill
+./install.sh --config ./my-skills.json             # 使用指定路径的配置文件
+./install.sh --no-config --dry-run                 # 忽略本机默认配置并预览安装计划
 ./install.sh --force                               # 覆盖并接管同名存量 skill
-./install.sh --dry-run                             # 预览将要安装/清理的内容
 ./install.sh --uninstall                           # 仅卸载由 d-skills 管理的 skill
+```
+
+本地配置文件格式见 [`config.example.json`](config.example.json)（结算规则：`最终安装 = (groups 展开 ∪ include) - exclude`；`groups` 写 `["*"]` 表示全部分组）：
+
+```json
+{
+  "agents": ["claude", "codex", "antigravity", "cursor"],
+  "groups": ["core", "code-intel", "shortcuts"],
+  "include": ["uiux-taste"],
+  "exclude": ["formal-verification"]
+}
 ```
 
 ### 方式二：通过 `npx skills` 安装
 
-仓库遵循标准的 `skills/<name>/SKILL.md` 布局，支持直接按需拉取全部或单个 skill：
+仓库保持标准的 `skills/<name>/SKILL.md` 一级平铺布局，支持直接按需拉取全部或单个 skill：
 
 ```bash
 npx skills add davidYichengWei/d-skills
@@ -44,9 +66,37 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 
 ---
 
-## 技能总览（34 个）
+## 技能总览（7 组，共 34 个）
 
-### 1. T3 多模型协作与控制面编排（6 个）
+分组清单定义在 [`catalog.json`](catalog.json)，`./install.sh --group <分组 ID>` 可按需选装。
+
+| 分组 ID | 分组名 | 数量 | 适用场景 / 依赖 |
+|---|---|---|---|
+| `core` | 工程核心 | 9 | 任意单 Agent 写代码、排障、代码治理、提交流程与 TLA+ 验证（零特殊依赖） |
+| `t3` | T3 多模型编排 | 6 | 面向 T3 Code 的跨模型议事、实现、打假与控制面并发（搭配 `core` 效果最全） |
+| `code-intel` | 代码理解与讲解 | 4 | 读陌生代码、查 PR/commit 动机、逐文件看 diff、可视化讲解 |
+| `ui` | 界面审美与验证 | 2 | Web / IM 卡片 / CLI 界面品味准则、风格样张与真实浏览器黑盒走查 |
+| `writing` | 写作与教学 | 4 | 技术文档、深度技术文章、演讲表达打磨与交互式教学 |
+| `shortcuts` | 对话手势与节奏 | 8 | 极短斜杠命令，用于穷尽澄清、对齐边界、控制推进节奏与交接上下文 |
+| `research` | 社媒一手调研 | 1 | 跨平台社媒一手声音收集（依赖本机桌面采集工具，纯服务器可不装） |
+
+### 1. `core` — 工程核心（9 个）
+
+不依赖 T3 Code，任意单 Agent（Claude Code / Codex / Cursor / Antigravity）开箱即用：
+
+| Skill | 作用 |
+|---|---|
+| [`t-mode`](skills/t-mode/SKILL.md) | 单 Agent 高品味工程执行底座：10 条工程品味与决策原则（抽离至 [`references/principles.md`](skills/t-mode/references/principles.md)）+ 自主推进红线 |
+| [`blast-radius`](skills/blast-radius/SKILL.md) | 越过 `grep` 边界评估改动影响面与隐式契约，或按证据阶梯核实评审意见在生产配置下是否可达 |
+| [`rethink`](skills/rethink/SKILL.md) | 第一性原理系统重审：先质疑问题真伪，再从零重想架构与流程，最后回撞基线给演进/裁剪建议（全程只读） |
+| [`gardening`](skills/gardening/SKILL.md) | 对指定仓库做一轮除草：找出写进代码里会反复长回来的坏样板，拔掉并固化为规则/检查 |
+| [`triage`](skills/triage/SKILL.md) | 线上/页面/任务异常的只读现场取证，严格按「发生了什么 / 是否符合预期 / 根因层 / 最小修法」汇报，不动现场 |
+| [`ship`](skills/ship/SKILL.md) | 仅提交并推送当前 Agent 自己产生的改动（保留他人/无关改动），并按仓库约定执行安装与收尾 |
+| [`correct`](skills/correct/SKILL.md) | 纠正 Agent 犯错与环境摩擦：按「代码 → 检查拦截 → 测试 → 脚本工具 → skill 说明 → 知识库」从高到低立项修复 |
+| [`harness-authoring`](skills/harness-authoring/SKILL.md) | 编写与评审 skill、`CLAUDE.md`/`AGENTS.md`、rules 与 agent 工具的判据（区分会过期与不会过期的内容） |
+| [`formal-verification`](skills/formal-verification/SKILL.md) | 用 TLA+（TLC）穷举并发/分布式协议交错找反例；自带跨平台 `scripts/fv.py`（支持 macOS/Linux，覆盖 C++/Go/Python/TS/JS/Rust 函数、Markdown spec 及整文件哈希防漂移） |
+
+### 2. `t3` — T3 多模型编排（6 个）
 
 面向 [T3 Code](https://github.com/pingdotgg/t3code) 跨模型编排场景（支持 Claude / Codex / Gemini 等异构模型按产物分工、议事质证、Proof 实证打假与隔离 worktree 并发；`d-mode` / `dispatch` / `t3-council` / `t3-impl` / `t3-verify` 及其子 agent 默认自动挂载 [`t-mode/references/principles.md`](skills/t-mode/references/principles.md) 的 10 条工程品味原则）：
 
@@ -59,23 +109,7 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 | [`d-mode`](skills/d-mode/SKILL.md) | T3 多模型协作总入口，串联 `council → impl → verify → ship/PR → correct` 自主推进到底 |
 | [`dispatch`](skills/dispatch/SKILL.md) | 持久化控制面编排模式：主会话不写代码，用独立 worktree 并发调度多任务并经 Merge Train 串行合入 |
 
-### 2. 高品味工程与 Agent 元能力（9 个）
-
-不依赖 T3 Code，任意单 Agent（Claude Code / Codex / Cursor / Antigravity）开箱即用：
-
-| Skill | 作用 |
-|---|---|
-| [`t-mode`](skills/t-mode/SKILL.md) | 单 Agent 高品味工程执行底座：10 条工程品味与决策原则（减法阶梯、根因修复、先拆共享后加锁、连败攻击前提、数字归因等）+ 自主推进红线 |
-| [`formal-verification`](skills/formal-verification/SKILL.md) | 用 TLA+（TLC）穷举并发/分布式协议交错找反例；自带跨平台 `scripts/fv.py`（支持 macOS/Linux，覆盖 C++/Go/Python/TS/JS/Rust 函数、Markdown spec 及整文件哈希防漂移） |
-| [`blast-radius`](skills/blast-radius/SKILL.md) | 越过 `grep` 边界评估改动影响面与隐式契约，或按证据阶梯核实 CR 意见在生产配置下是否可达 |
-| [`correct`](skills/correct/SKILL.md) | 纠正 Agent 犯错与环境摩擦：按「代码 → 检查拦截 → 测试 → 脚本工具 → skill 说明 → 知识库」从高到低立项修复 |
-| [`harness-authoring`](skills/harness-authoring/SKILL.md) | 编写与评审 skill、`CLAUDE.md`/`AGENTS.md`、rules 与 agent 工具的判据（区分会过期与不会过期的内容） |
-| [`rethink`](skills/rethink/SKILL.md) | 第一性原理系统重审：先质疑问题真伪，再从零重想架构与流程，最后回撞基线给演进/裁剪建议（全程只读） |
-| [`gardening`](skills/gardening/SKILL.md) | 对指定仓库做一轮除草：找出写进代码里会反复长回来的坏样板，拔掉并固化为规则/检查 |
-| [`triage`](skills/triage/SKILL.md) | 线上/页面/任务异常的只读现场取证，严格按「发生了什么 / 是否符合预期 / 根因层 / 最小修法」汇报，不动现场 |
-| [`ship`](skills/ship/SKILL.md) | 仅提交并推送当前 Agent 自己产生的改动（保留他人/无关改动），并按仓库约定执行安装与收尾 |
-
-### 3. 代码理解、考古与真实浏览器验证（5 个）
+### 3. `code-intel` — 代码理解与讲解（4 个）
 
 | Skill | 作用 |
 |---|---|
@@ -83,25 +117,24 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 | [`why`](skills/why/SKILL.md) | 从 `git blame/log` 与关联的 GitHub PR/Issue、GitLab MR 考证一段代码为什么写成这样，按证据强度分级并给出改动约束 |
 | [`what-changed`](skills/what-changed/SKILL.md) | 带用户逐文件走一遍代码改动：改了什么、为什么改、是否都必要 |
 | [`show-me`](skills/show-me/SKILL.md) | 用精炼图表、代码结构草图和聚焦 HTML 可视化讲清当前概念或机制 |
-| [`ui-verify`](skills/ui-verify/SKILL.md) | 为数据驱动的 Web 控制台或交互应用创建并维护项目级真实浏览器验证技能（`.agents/skills/verify-<app>/`） |
 
-### 4. 界面品味、技术写作与教学（5 个）
+### 4. `ui` — 界面审美与验证（2 个）
 
 | Skill | 作用 |
 |---|---|
 | [`uiux-taste`](skills/uiux-taste/SKILL.md) | Web / IM 机器人 / CLI 界面品味准则、信息密度与用色预算、Fresh-Context 黑盒体验走查与 4 套风格参考样张（[风格 demo](skills/uiux-taste/assets/style-demo/)），含可自行 fork 校准的判例库 |
-| [`made-to-stick`](skills/made-to-stick/SKILL.md) | 按《Made to Stick》原则打磨分享、演讲与说服材料，让听众记得住、能转述、愿行动 |
-| [`technical-writing`](skills/technical-writing/SKILL.md) | 面向读者的技术写作（设计文档、PR 描述、性能报告、故障复盘、Runbook），去 AI 腔、口径与分母严谨 |
-| [`technical-article-writing`](skills/technical-article-writing/SKILL.md) | 把工程实践提炼成深度技术文章，涵盖立意校准、结构迭代与互动图表配图节奏 |
-| [`teach`](skills/teach/SKILL.md) | 在当前工作区里以交互式练习教授一项新技能或概念 |
+| [`ui-verify`](skills/ui-verify/SKILL.md) | 为数据驱动的 Web 控制台或交互应用创建并维护项目级真实浏览器验证技能（`.agents/skills/verify-<app>/`） |
 
-### 5. 真实世界信息调研（1 个）
+### 5. `writing` — 写作与教学（4 个）
 
 | Skill | 作用 |
 |---|---|
-| [`social-intel`](skills/social-intel/SKILL.md) | 跨平台收集真实用户声音、痛点与付费信号（小红书、抖音、闲鱼、公众号、X、Reddit、知乎/B 站），自带上下文精简脚本、健康检查与账号风控限流门禁；首次搭建见 [`SETUP.md`](skills/social-intel/SETUP.md) |
+| [`technical-writing`](skills/technical-writing/SKILL.md) | 面向读者的技术写作（设计文档、PR 描述、性能报告、故障复盘、Runbook），去 AI 腔、口径与分母严谨 |
+| [`technical-article-writing`](skills/technical-article-writing/SKILL.md) | 把工程实践提炼成深度技术文章，涵盖立意校准、结构迭代与互动图表配图节奏 |
+| [`made-to-stick`](skills/made-to-stick/SKILL.md) | 按《Made to Stick》原则打磨分享、演讲与说服材料，让听众记得住、能转述、愿行动 |
+| [`teach`](skills/teach/SKILL.md) | 在当前工作区里以交互式练习教授一项新技能或概念 |
 
-### 6. 高频交互手势（Workflow Shortcuts，8 个）
+### 6. `shortcuts` — 对话手势与节奏（8 个）
 
 | Skill | 作用 |
 |---|---|
@@ -114,12 +147,18 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 | [`side-task`](skills/side-task/SKILL.md) | 主线任务中顺手修一个旁路小问题并把结果汇回当前会话 |
 | [`i-have-adhd`](skills/i-have-adhd/SKILL.md) | 面向 ADHD 读者的输出塑形：下一步动作前置、编号清晰、跨轮重述状态、抑制跑题 |
 
+### 7. `research` — 社媒一手调研（1 个）
+
+| Skill | 作用 |
+|---|---|
+| [`social-intel`](skills/social-intel/SKILL.md) | 跨平台收集真实用户声音、痛点与付费信号（小红书、抖音、闲鱼、公众号、X、Reddit、知乎/B 站），自带上下文精简脚本、健康检查与账号风控限流门禁；首次搭建见 [`SETUP.md`](skills/social-intel/SETUP.md) |
+
 ---
 
 ## 本地测试与安全门禁
 
 ```bash
-python3 -m unittest discover -s tests -v   # 验证安装器、manifest 隔离与 fv.py 多语言指纹
+python3 -m unittest discover -s tests -v   # 验证 catalog 一致性、分组/配置安装、--update 与 fv.py
 python3 scripts/audit_public.py            # 公开发布脱敏扫描（0 违例通过）
 ```
 

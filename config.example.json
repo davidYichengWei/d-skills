@@ -1,0 +1,19 @@
+{
+  "agents": [
+    "claude",
+    "codex",
+    "antigravity",
+    "cursor"
+  ],
+  "groups": [
+    "core",
+    "code-intel",
+    "shortcuts"
+  ],
+  "include": [
+    "uiux-taste"
+  ],
+  "exclude": [
+    "formal-verification"
+  ]
+}

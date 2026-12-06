@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "groups": [
+    {
+      "id": "core",
+      "title": "工程核心",
+      "description": "任意单 Agent 写代码、排障、代码治理、提交流程与 TLA+ 形式化验证（零特殊工具依赖）",
+      "skills": [
+        {
+          "name": "t-mode",
+          "summary": "单 Agent 高品味工程执行底座：10 条工程品味与决策原则（抽离至 references/principles.md）+ 自主推进红线"
+        },
+        {
+          "name": "blast-radius",
+          "summary": "越过 grep 边界评估改动影响面与隐式契约，或按证据阶梯核实评审意见在生产配置下是否可达"
+        },
+        {
+          "name": "rethink",
+          "summary": "第一性原理系统重审：先质疑问题真伪，再从零重想架构与流程，最后回撞基线给演进/裁剪建议（全程只读）"
+        },
+        {
+          "name": "gardening",
+          "summary": "对指定仓库做一轮除草：找出写进代码里会反复长回来的坏样板，拔掉并固化为规则/检查"
+        },
+        {
+          "name": "triage",
+          "summary": "线上/页面/任务异常的只读现场取证，严格按「发生了什么 / 是否符合预期 / 根因层 / 最小修法」汇报，不动现场"
+        },
+        {
+          "name": "ship",
+          "summary": "仅提交并推送当前 Agent 自己产生的改动（保留他人/无关改动），并按仓库约定执行安装与收尾"
+        },
+        {
+          "name": "correct",
+          "summary": "纠正 Agent 犯错与环境摩擦：按「代码 → 检查拦截 → 测试 → 脚本工具 → skill 说明 → 知识库」从高到低立项修复"
+        },
+        {
+          "name": "harness-authoring",
+          "summary": "编写与评审 skill、CLAUDE.md/AGENTS.md、rules 与 agent 工具的判据（区分会过期与不会过期的内容）"
+        },
+        {
+          "name": "formal-verification",
+          "summary": "用 TLA+（TLC）穷举并发/分布式协议交错找反例；自带跨平台 scripts/fv.py 与多语言函数指纹防漂移"
+        }
+      ]
+    },
+    {
+      "id": "t3",
+      "title": "T3 多模型编排",
+      "description": "面向 T3 Code 的跨模型议事、分工实现、Proof 打假与隔离 worktree 控制面编排（自动挂载 t-mode 工程原则）",
+      "skills": [
+        {
+          "name": "t3-setup",
+          "summary": "生成/校验 ~/.config/t3-collab/config.json，配置各厂商 standard / heavy 档位与默认分工"
+        },
+        {
+          "name": "t3-council",
+          "summary": "多模型并行只读议事与疑难会诊；首轮独立发散，有实质分歧时条件触发第 2 轮匿名交叉质证"
+        },
+        {
+          "name": "t3-impl",
+          "summary": "按产物类型（代码 / UI / prompt）委派实现模型落地，混合任务锁契约并行，主控亲审 diff 并验测"
+        },
+        {
+          "name": "t3-verify",
+          "summary": "先立 Proof 证据包，再派全员异构模型并行审 Proof 漏洞与轻量实证打假"
+        },
+        {
+          "name": "d-mode",
+          "summary": "T3 多模型协作总入口，串联 council → impl → verify → ship/PR → correct 自主推进到底"
+        },
+        {
+          "name": "dispatch",
+          "summary": "持久化控制面编排模式：主会话不写代码，用独立 worktree 并发调度多任务并经 Merge Train 串行合入"
+        }
+      ]
+    },
+    {
+      "id": "code-intel",
+      "title": "代码理解与讲解",
+      "description": "读陌生代码、查 PR/commit 历史动机、逐文件走查改动与可视化讲解机制",
+      "skills": [
+        {
+          "name": "how",
+          "summary": "资深工程师视角探索代码库，回答「X 是怎么工作的」，建立可操作的心智模型"
+        },
+        {
+          "name": "why",
+          "summary": "从 git blame/log 与关联的 GitHub PR/Issue、GitLab MR 考证代码由来，按证据强度分级并给出改动约束"
+        },
+        {
+          "name": "what-changed",
+          "summary": "带用户逐文件走一遍代码改动：改了什么、为什么改、是否都必要"
+        },
+        {
+          "name": "show-me",
+          "summary": "用精炼图表、代码结构草图和聚焦 HTML 可视化讲清当前概念或机制"
+        }
+      ]
+    },
+    {
+      "id": "ui",
+      "title": "界面审美与验证",
+      "description": "Web / IM 卡片 / CLI 界面品味准则、风格样张与项目级真实浏览器黑盒验真",
+      "skills": [
+        {
+          "name": "uiux-taste",
+          "summary": "Web / IM 机器人 / CLI 界面品味准则、信息密度与用色预算、Fresh-Context 黑盒体验走查与 4 套风格参考样张"
+        },
+        {
+          "name": "ui-verify",
+          "summary": "为数据驱动的 Web 控制台或交互应用创建并维护项目级真实浏览器验证技能（.agents/skills/verify-<app>/）"
+        }
+      ]
+    },
+    {
+      "id": "writing",
+      "title": "写作与教学",
+      "description": "技术文档、深度技术文章、演讲说服材料打磨与交互式概念教学",
+      "skills": [
+        {
+          "name": "technical-writing",
+          "summary": "面向读者的技术写作（设计文档、PR 描述、性能报告、故障复盘、Runbook），去 AI 腔、口径与分母严谨"
+        },
+        {
+          "name": "technical-article-writing",
+          "summary": "把工程实践提炼成深度技术文章，涵盖立意校准、结构迭代与互动图表配图节奏"
+        },
+        {
+          "name": "made-to-stick",
+          "summary": "按《Made to Stick》原则打磨分享、演讲与说服材料，让听众记得住、能转述、愿行动"
+        },
+        {
+          "name": "teach",
+          "summary": "在当前工作区里以交互式练习教授一项新技能或概念"
+        }
+      ]
+    },
+    {
+      "id": "shortcuts",
+      "title": "对话手势与节奏",
+      "description": "极短斜杠命令，用于穷尽澄清、对齐边界、控制推进节奏与交接上下文",
+      "skills": [
+        {
+          "name": "grill",
+          "summary": "决策树式穷尽追问，先自查事实再逐题向用户对齐未决分叉（跨 4 端 Agent 通用）"
+        },
+        {
+          "name": "align",
+          "summary": "动手前复述目标与问题边界，确认理解没偏"
+        },
+        {
+          "name": "go",
+          "summary": "同意上一条回复里的推荐方案，直接执行并只汇报结果"
+        },
+        {
+          "name": "left",
+          "summary": "回顾当前对话，列出没做完、被遗漏或值得补的事"
+        },
+        {
+          "name": "wait-what",
+          "summary": "把上一条没讲明白的输出换一种更清楚的方式重讲一遍"
+        },
+        {
+          "name": "handoff",
+          "summary": "将当前长会话压缩成结构化交接文档，交给下一个 Agent 无缝接手"
+        },
+        {
+          "name": "side-task",
+          "summary": "主线任务中顺手修一个旁路小问题并把结果汇回当前会话"
+        },
+        {
+          "name": "i-have-adhd",
+          "summary": "面向 ADHD 读者的输出塑形：下一步动作前置、编号清晰、跨轮重述状态、抑制跑题"
+        }
+      ]
+    },
+    {
+      "id": "research",
+      "title": "社媒一手调研",
+      "description": "跨平台收集真实用户声音、痛点与付费信号（依赖本机桌面采集工具，纯服务器可跳过）",
+      "skills": [
+        {
+          "name": "social-intel",
+          "summary": "小红书、抖音、闲鱼、公众号、X、Reddit、知乎/B 站一手调研，自带精简脚本、健康检查与风控门禁"
+        }
+      ]
+    }
+  ],
+  "soft_dependencies": {
+    "t3": [
+      "t-mode",
+      "ship",
+      "correct"
+    ]
+  }
+}
