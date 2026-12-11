@@ -183,7 +183,7 @@ class TestInstaller(unittest.TestCase):
             home = Path(td)
             r_all = self.run_install(home, "--list", extra_env={"COLUMNS": "80"})
             self.assertEqual(r_all.returncode, 0, r_all.stderr)
-            self.assertIn("34 skills across 7 group(s)", r_all.stdout)
+            self.assertIn("35 skills across 7 group(s)", r_all.stdout)
             self.assertIn("[core]", r_all.stdout)
             self.assertIn("[research]", r_all.stdout)
             for line in r_all.stdout.splitlines():
@@ -248,7 +248,7 @@ class TestInstaller(unittest.TestCase):
             mf = json.loads((home / ".claude" / "skills" / ".d-skills-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 mf["skills"],
-                ["d-mode", "dispatch", "t3-council", "t3-impl", "t3-verify", "ui-verify", "uiux-taste", "why"],
+                ["d-mode", "project-manager", "t3-council", "t3-impl", "t3-verify", "ui-verify", "uiux-taste", "why"],
             )
             self.assertIn("note: group 't3' works best with:", r.stdout)
             self.assertIn("t-mode", r.stdout)
@@ -354,7 +354,7 @@ class TestInstaller(unittest.TestCase):
             home = Path(td)
             r = self.run_install(home)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("installed 34 skills for claude", r.stdout)
+            self.assertIn("installed 35 skills for claude", r.stdout)
             self.assertIn("./install.sh -i", r.stdout)
 
     def test_interactive_line_mode_custom_groups_and_reconfig(self) -> None:
@@ -405,7 +405,7 @@ class TestInstaller(unittest.TestCase):
 
             # First run in 80x24 PTY with NO flags -> auto-enters 3-step wizard:
             # Step 1: Enter (accept detected Claude + Cursor)
-            # Step 2: Enter (accept recommended preset = core + t3 + code-intel + shortcuts = 27 skills)
+            # Step 2: Enter (accept recommended preset = core + t3 + code-intel + shortcuts = 28 skills)
             # Step 3: Enter (confirm Y)
             rc, raw_out = run_in_pty(
                 [sys.executable, str(INSTALL_PY)],
@@ -421,7 +421,7 @@ class TestInstaller(unittest.TestCase):
             plain = strip_ansi(raw_out)
             self.assertEqual(rc, 0, plain)
             self.assertIn("已检测到 T3 Code", plain)
-            self.assertIn("27 个 · core/t3/code-intel/shortcuts（含 T3）", plain)
+            self.assertIn("28 个 · core/t3/code-intel/shortcuts（含 T3）", plain)
             self.assertIn("同步完成", plain)
             self.assertIn("$t3-setup", plain)
             # No silent truncation on any primary menu item or next-step line at 80 cols
@@ -467,7 +467,7 @@ class TestInstaller(unittest.TestCase):
             plain3 = strip_ansi(raw_out3)
             self.assertEqual(rc3, 0, plain3)
             mf = json.loads((home / ".claude" / "skills" / ".d-skills-manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(mf["skills"]), 34)
+            self.assertEqual(len(mf["skills"]), 35)
 
     def test_pty_ctrl_c_cancels_cleanly_and_restores_cursor(self) -> None:
         with tempfile.TemporaryDirectory() as td:

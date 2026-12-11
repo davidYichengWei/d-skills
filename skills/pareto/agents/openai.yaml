@@ -1,0 +1,6 @@
+interface:
+  display_name: "pareto"
+  short_description: "问清现有做法是不是 Pareto 最优：有哪些白拿的改进，现有取舍该不该调。"
+
+policy:
+  allow_implicit_invocation: false

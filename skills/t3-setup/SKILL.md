@@ -38,12 +38,13 @@ disable-model-invocation: true
   - `standard` 档（日常讨论、实现与常规验收）：先选模型、再选对应思考档位；
   - `heavy` 档（重要设计、疑难排查或显式升档）：先选模型、再选对应思考档位；
   - 模型选项列出该 provider 实时可用的全部原生候选模型，思考档位选项列出该 provider 真实的完整枚举（不同模型上限有差异时在选项中标明），允许自由组合任意「模型 × 思考档位」。
-- **最后独立确认 `workflow` 映射（拆成 5 个独立问题）**：
-  - `council`（多选，默认推荐 `["claude", "codex", "gemini"]`，三家异构便于第 2 轮匿名交叉质证避免 1v1 僵局）
+- **最后独立确认 `workflow` 映射（拆成 6 个独立问题）**：
+  - `council`（多选，支持裸别名或 `"<alias>.<tier>"` 如 `"codex.heavy"`，默认推荐 `["claude", "codex", "gemini"]`，三家异构便于第 2 轮匿名交叉质证避免 1v1 僵局）
   - `implement.code`（单选，代码实现默认模型，默认推荐 `"codex"`）
   - `implement.prompt`（单选，agent prompt / skill / rules 撰写默认模型，默认推荐 `"claude"`）
   - `implement.ui`（单选，给人看的 Web 界面设计与前端代码默认模型，支持 `"<alias>.<tier>"`，默认推荐 `"claude.heavy"`）
-  - `verify`（多选，默认推荐 `["claude", "codex", "gemini"]`）
+  - `verify`（多选，支持裸别名或 `"<alias>.<tier>"` 如 `"codex.heavy"`，默认推荐 `["claude", "codex", "gemini"]`）
+  - `patrol`（巡检三档，各单选：`mechanical` / `judgment` / `deep`，默认推荐同一家族的梯度 `"claude.light"` / `"claude.mid"` / `"claude.standard"`；`light`、`mid` 是可选 tier，用到时在对应别名下补上，如 Haiku 低档、Sonnet 中档）。重跑时保留已有的 `patrol` 和可选 tier。
 
 ## 5. 校验并写入配置
 
@@ -61,7 +62,9 @@ disable-model-invocation: true
     "claude": {
       "provider": "claudeAgent",
       "standard": { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
-      "heavy":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } }
+      "heavy":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
+      "light":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
+      "mid":      { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } }
     },
     "codex": {
       "provider": "codex",
@@ -76,7 +79,8 @@ disable-model-invocation: true
       "prompt": "claude",
       "ui":     "claude.heavy"
     },
-    "verify":    ["claude", "codex", "gemini"]
+    "verify":    ["claude", "codex", "gemini"],
+    "patrol":    { "mechanical": "claude.light", "judgment": "claude.mid", "deep": "claude.standard" }
   }
 }
 ```

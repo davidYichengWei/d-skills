@@ -9,22 +9,22 @@ disable-model-invocation: true
 
 不直接把代码扔给多模型做泛泛 Code Review；先由主控实跑出 **Proof 证据包**，再把意图、Proof 与 diff 并行交给多个全新上下文的模型做「审 Proof 漏洞 + 实证打假」，一轮收口。
 
-**控制面叠加规则**：若当前会话已处于 `dispatch`，本次调用作为单任务 `profile: verify` 执行，主会话不亲自在主工作区跑重测试，也不派测试 worker 进 `staging-wt`；若目标（如 `implement` 刚产出的 `worker_wt`）已具备改后实测 Proof，**直接并行扇出异构只读打假**（brief 中明确指定 `worker_wt` 绝对路径与 `git -C <worker_wt> diff <worker_base_sha>`，全部打假返回前不得清理 `worker_wt`）；仅在尚未立 Proof 时，才先派 1 个 `isolation: "worktree"` 异步 worker 经 `sync-worker --at <固定SHA>`（或 `--carry-from <未合wt>`）跑测产出 Proof，再异步并行扇出异构只读打假。
+**控制面叠加规则**：若当前会话已处于 `project-manager` 主控模式，本次调用作为单任务 `profile: verify` 执行，主会话不亲自在主工作区跑重测试，也不派测试 worker 进 `staging-wt`；若目标（如子任务刚产出的 `worker_wt`）已具备改后实测 Proof，**直接并行扇出异构只读打假**（brief 中明确指定 `worker_wt` 绝对路径与 `git -C <worker_wt> diff <worker_base_sha>`，全部打假返回前不得清理 `worker_wt`）；仅在尚未立 Proof 时，才先派 1 个 `isolation: "worktree"` 异步 worker 经 `sync-worker --at <固定SHA>`（或 `--carry-from <未合wt>`）跑测产出 Proof，再异步并行扇出异构只读打假。
 
-**工程品味底座**：若当前会话尚未加载 `t-mode`，先读取同级 `../t-mode/references/principles.md`（若当前环境未安装 `t-mode` 则跳过），将其中 10 条工程原则（尤其是 #3/#5/#7/#8/#9）用于立 Proof、复核缺陷定级与减法收口；不改变本文件的只读打假边界、禁跑重活与控制面规则（子模型通过 `worker.md` 同步挂载同一份原则）。
+**工程品味底座**：若当前会话尚未加载 `t-mode`，先读取同级 `../t-mode/references/principles.md`（未安装 `t-mode` 则跳过），将其中 10 条工程原则（尤其是 #3/#5/#7/#8/#9）用于立 Proof、复核缺陷定级与减法收口；不改变本文件的只读打假边界、禁跑重活与控制面规则（子模型通过 `worker.md` 同步挂载同一份原则）。
 
 ## 1. 环境与配置前置检查
 
 1. 调用 `orchestrator_capabilities`（本线程已有成功结果且未切换 provider 时可直接复用）。若当前会话无 T3 编排通道（既无直接的 `delegate_task` 工具，也不存在 `T3_ACP_MCP_NODE` 的 `acp-mcp-call` 通道），**立即报错停止**，提示该 skill 仅限 T3 Code 内使用，严禁回退去拼 `codex exec` / `claude -p` 等外部模型 CLI（若 `delegate_task` 未直接暴露为 MCP 工具但存在 `T3_ACP_MCP_NODE`，直接走 T3 官方 `acp-mcp-call delegate_task`）。
 2. 读取 `~/.config/t3-collab/config.json`（确认 `version == 1`）。若配置缺失、格式无效，或本次选用的 `(provider, model, options)` 不在 `orchestrator_capabilities` 可用清单（`canRunChildTask: true` 且选项合法）中，**立即停止并直接报告 `~/.config/t3-collab/config.json` 缺失或失效的具体条目与原因**，严禁私自替补其他模型或 provider。
 3. **参验模型与档位**：
-   - 默认取 `workflow.verify` 全部别名（各开全新上下文 `delegate_task`，不继承父对话历史）；支持用户显式指定子集；
-   - 默认使用 `standard` 档；参数包含 `heavy`（或「重档」「升档」）时全员切到 `heavy` 档。
+   - 默认取 `workflow.verify` 全部条目（各开全新上下文 `delegate_task`，不继承父对话历史）；支持用户显式指定子集；
+   - 默认使用 `standard` 档；参数包含 `heavy`（或「重档」「升档」）时全员切到 `heavy` 档。若条目写成 `"<alias>.<tier>"`（如 `"codex.heavy"`），默认按其指定档位解析 `models.<alias>.<tier>`（传 `heavy` 时仍统一用 `heavy`）。
 
 ## 2. 阶段 1：主控先按真实流程立 Proof（空手不送审）
 
 所有主干验证（构建、测试、lint、形式化验证、环境部署或集成验证等）统一由**主控**在阶段 1 完成，目标是以最低成本找出改动没满足意图的地方，而不是让已有测试变绿：
-1. **锁定范围与意图**：记录 `git status --short`、base SHA、`git diff` 查看命令（`dispatch` 下为 `worker_wt` 绝对路径与 `git -C <worker_wt> diff <worker_base_sha>`），并用 1~2 句写清本次原始意图与明确非目标；外部平台背景默认给链接/编号，仅对缺对应 MCP 权限的模型落盘原始文本。
+1. **锁定范围与意图**：记录 `git status --short`、base SHA、`git diff` 查看命令（`project-manager` 下为 `worker_wt` 绝对路径与 `git -C <worker_wt> diff <worker_base_sha>`），并用 1~2 句写清本次原始意图与明确非目标；外部平台背景默认给链接/编号，仅对缺对应 MCP 权限的模型落盘原始文本。
 2. **复用已有实测并按最低成本一层补齐验证**：
    - **避免重复跑**：**最后一次改代码之后**、当前代码树未再变动的实跑验证（含主控亲手执行，或 `t3-impl` / worker 刚交回且留有完整命令、cwd、退出码与真实通过/失败数的结果），直接复用进 Proof，不重复跑耗时构建或套件；仅补跑尚未覆盖或改后未重跑的项；
    - **选对手段与成本层**：优先使用当前项目自身的验证约定（`AGENTS.md`/`CLAUDE.md`、测试/构建脚本）以及当前环境已安装的相关验证 skill 中最适用的手段，且落在**能抓住对应风险的最低成本一层**（单测/lint/短脚本能锁住的不跑全量套件，本地能复现的不部署集群；重型云环境或外部流水线只在确为唯一能验证该风险的手段时才走；纯文案/注释/规则类改动只跑语法、引用或格式等轻检查，不硬造测试）；

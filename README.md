@@ -1,8 +1,8 @@
 # d-skills
 
-> A curated collection of **34 battle-tested Agent Skills** organized into **7 modular groups** — covering high-taste engineering, T3 multi-model orchestration, TLA+ formal verification, code archeology, UI/UX calibration, technical writing, workflow shortcuts, and real-world research — compatible with **Claude Code**, **Codex**, **Antigravity**, and **Cursor**.
+> A curated collection of **35 battle-tested Agent Skills** organized into **7 modular groups** — covering high-taste engineering, T3 multi-model orchestration, TLA+ formal verification, code archeology, UI/UX calibration, technical writing, workflow shortcuts, and real-world research — compatible with **Claude Code**, **Codex**, **Antigravity**, and **Cursor**.
 
-一套经过大量真实工程与调研打磨的 **34 个 Agent Skills**，按装机场景拆为 **7 个可选分组**（见单一事实源 [`catalog.json`](catalog.json)），支持按组、按单个 skill 或通过本地配置文件选择性同步，开箱适配 **Claude Code、Codex、Antigravity、Cursor**，纯文件同步、零侵入全局配置或 hook。
+一套经过大量真实工程与调研打磨的 **35 个 Agent Skills**，按装机场景拆为 **7 个可选分组**（见单一事实源 [`catalog.json`](catalog.json)），支持按组、按单个 skill 或通过本地配置文件选择性同步，开箱适配 **Claude Code、Codex、Antigravity、Cursor**，纯文件同步、零侵入全局配置或 hook。
 
 ---
 
@@ -31,7 +31,7 @@ cd ~/tools/d-skills
 
 ```bash
 ./install.sh -i                                    # 重新打开交互向导（自动带入当前配置）
-./install.sh --list                                # 按 7 个分组浏览全部 34 个 skill
+./install.sh --list                                # 按 7 个分组浏览全部 35 个 skill
 ./install.sh --update                              # 一键 git pull --ff-only 并按已保存配置重装（零 hook 侵入）
 ./install.sh -y                                    # 跳过交互向导，按默认或已有配置直接执行（脚本/CI 适用）
 
@@ -69,7 +69,7 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 
 ---
 
-## 技能总览（7 组，共 34 个）
+## 技能总览（7 组，共 35 个）
 
 分组清单定义在 [`catalog.json`](catalog.json)，`./install.sh --group <分组 ID>` 可按需选装。
 
@@ -80,7 +80,7 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 | `code-intel` | 代码理解与讲解 | 4 | 读陌生代码、查 PR/commit 动机、逐文件看 diff、可视化讲解 |
 | `ui` | 界面审美与验证 | 2 | Web / IM 卡片 / CLI 界面品味准则、风格样张与真实浏览器黑盒走查 |
 | `writing` | 写作与教学 | 4 | 技术文档、深度技术文章、演讲表达打磨与交互式教学 |
-| `shortcuts` | 对话手势与节奏 | 8 | 极短斜杠命令，用于穷尽澄清、对齐边界、控制推进节奏与交接上下文 |
+| `shortcuts` | 对话手势与节奏 | 9 | 极短斜杠命令，用于穷尽澄清、对齐边界、控制推进节奏与交接上下文 |
 | `research` | 社媒一手调研 | 1 | 跨平台社媒一手声音收集（依赖本机桌面采集工具，纯服务器可不装） |
 
 ### 1. `core` — 工程核心（9 个）
@@ -101,16 +101,16 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 
 ### 2. `t3` — T3 多模型编排（6 个）
 
-面向 [T3 Code](https://github.com/pingdotgg/t3code) 跨模型编排场景（支持 Claude / Codex / Gemini 等异构模型按产物分工、议事质证、Proof 实证打假与隔离 worktree 并发；`d-mode` / `dispatch` / `t3-council` / `t3-impl` / `t3-verify` 及其子 agent 默认自动挂载 [`t-mode/references/principles.md`](skills/t-mode/references/principles.md) 的 10 条工程品味原则）：
+面向 [T3 Code](https://github.com/pingdotgg/t3code) 跨模型编排场景（支持 Claude / Codex / Gemini 等异构模型按产物分工、议事质证、Proof 实证打假与隔离 worktree 并发；`d-mode` / `project-manager` / `t3-council` / `t3-impl` / `t3-verify` 及其子 agent 默认自动挂载 [`t-mode/references/principles.md`](skills/t-mode/references/principles.md) 的 10 条工程品味原则）：
 
 | Skill | 作用 |
 |---|---|
-| [`t3-setup`](skills/t3-setup/SKILL.md) | 生成/校验 `~/.config/t3-collab/config.json`，配置各厂商 `standard` / `heavy` 档位与默认分工 |
+| [`t3-setup`](skills/t3-setup/SKILL.md) | 生成/校验 `~/.config/t3-collab/config.json`，配置各厂商模型档位、默认分工与巡检 |
 | [`t3-council`](skills/t3-council/SKILL.md) | 多模型并行只读议事与疑难会诊；首轮独立发散，有实质分歧时条件触发第 2 轮匿名交叉质证 |
 | [`t3-impl`](skills/t3-impl/SKILL.md) | 按产物类型（代码 / UI / prompt）委派实现模型落地，混合任务锁契约并行，主控亲审 diff 并验测 |
 | [`t3-verify`](skills/t3-verify/SKILL.md) | 先立 Proof 证据包，再派全员异构模型并行审 Proof 漏洞与轻量实证打假 |
 | [`d-mode`](skills/d-mode/SKILL.md) | T3 多模型协作总入口，串联 `council → impl → verify → ship/PR → correct` 自主推进到底 |
-| [`dispatch`](skills/dispatch/SKILL.md) | 持久化控制面编排模式：主会话不写代码，用独立 worktree 并发调度多任务并经 Merge Train 串行合入 |
+| [`project-manager`](skills/project-manager/SKILL.md) | 在 T3 Code 中协调独立 worktree 线程、串行合入、部署和任务收尾 |
 
 ### 3. `code-intel` — 代码理解与讲解（4 个）
 
@@ -137,13 +137,14 @@ npx skills add davidYichengWei/d-skills --skill t-mode
 | [`made-to-stick`](skills/made-to-stick/SKILL.md) | 按《Made to Stick》原则打磨分享、演讲与说服材料，让听众记得住、能转述、愿行动 |
 | [`teach`](skills/teach/SKILL.md) | 在当前工作区里以交互式练习教授一项新技能或概念 |
 
-### 6. `shortcuts` — 对话手势与节奏（8 个）
+### 6. `shortcuts` — 对话手势与节奏（9 个）
 
 | Skill | 作用 |
 |---|---|
 | [`grill`](skills/grill/SKILL.md) | 决策树式穷尽追问，先自查事实再逐题向用户对齐未决分叉（跨 4 端 Agent 通用） |
 | [`align`](skills/align/SKILL.md) | 动手前复述目标与问题边界，确认理解没偏 |
 | [`go`](skills/go/SKILL.md) | 同意上一条回复里的推荐方案，直接执行并只汇报结果 |
+| [`pareto`](skills/pareto/SKILL.md) | 找出可以直接做且不牺牲现有目标的改进，说明剩下的取舍 |
 | [`left`](skills/left/SKILL.md) | 回顾当前对话，列出没做完、被遗漏或值得补的事 |
 | [`wait-what`](skills/wait-what/SKILL.md) | 把上一条没讲明白的输出换一种更清楚的方式重讲一遍 |
 | [`handoff`](skills/handoff/SKILL.md) | 将当前长会话压缩成结构化交接文档，交给下一个 Agent 无缝接手 |

@@ -1,6 +1,0 @@
-interface:
-  display_name: "dispatch"
-  short_description: "在 T3 Code 中开启控制面多任务编排模式：前台只做路由与合入，后台多工作树并行委派并支持按任务选执行方式。"
-
-policy:
-  allow_implicit_invocation: false

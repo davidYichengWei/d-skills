@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Live board for dispatch: a loopback HTTP server plus one self-contained page.
+"""Live board for project-manager: a loopback HTTP server plus one self-contained page.
 
-Python 3.8+ standard library only. The server reads <git-common-dir>/dispatch/ledger.json on
+Python 3.8+ standard library only. The server reads <git-common-dir>/pm/ledger.json on
 every poll, asking git (read-only) about the staging branch and, on a task's own page, about the
-files that task has changed. It writes in two places only, both through dispatch_ctl under the
+files that task has changed. It writes in two places only, both through pm_ctl under the
 ledger lock and both only for a request from its own page: the user's answer to a decision the
-control plane filed with `dispatch_ctl.py ask`, and a retry of laying merged changes onto the
+control plane filed with `pm_ctl.py ask`, and a retry of laying merged changes onto the
 home worktree (the same guarded `handoff --mode working-tree` the control plane runs, with no
 model turn in between). Wording, grouping and status mapping are decided here so the page only
 renders.
@@ -16,8 +16,8 @@ renders.
   POST /api/attention/<id>/answer   the user's pick; same-origin requests from the page only
   POST /api/handoff/retry           lay what is merged onto the home worktree; same-origin only
 
-Started through `dispatch_ctl.py serve`; the background instance records itself in
-<git-common-dir>/dispatch/ui.json and exits by itself once that record is gone.
+Started through `pm_ctl.py serve`; the background instance records itself in
+<git-common-dir>/pm/ui.json and exits by itself once that record is gone.
 """
 
 from __future__ import annotations
@@ -47,18 +47,18 @@ _HERE = pathlib.Path(__file__).resolve().parent
 
 
 def _load_ctl():
-    module = sys.modules.get("dispatch_ctl")
+    module = sys.modules.get("pm_ctl")
     if module is not None:
         return module
-    ctl_path = _HERE / "dispatch_ctl.py"
+    ctl_path = _HERE / "pm_ctl.py"
     main_mod = sys.modules.get("__main__")
     main_file = getattr(main_mod, "__file__", None)
     if main_file and pathlib.Path(main_file).resolve() == ctl_path:
-        sys.modules["dispatch_ctl"] = main_mod  # type: ignore[assignment]
+        sys.modules["pm_ctl"] = main_mod  # type: ignore[assignment]
         return main_mod
-    spec = importlib.util.spec_from_file_location("dispatch_ctl", str(ctl_path))
+    spec = importlib.util.spec_from_file_location("pm_ctl", str(ctl_path))
     module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
-    sys.modules["dispatch_ctl"] = module
+    sys.modules["pm_ctl"] = module
     spec.loader.exec_module(module)  # type: ignore[union-attr]
     return module
 
@@ -1843,7 +1843,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
 
   /* ---- what is folded: remembered in this browser, per repository ---- */
   function loadPrefs(name) {
-    ui.prefKey = 'dispatch-board:' + name;
+    ui.prefKey = 'pm-board:' + name;
     try {
       var raw = JSON.parse(window.localStorage.getItem(ui.prefKey) || '{}') || {};
       ['sections', 'cards', 'folds'].forEach(function (k) {
@@ -2310,7 +2310,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
     if (idle) {
       patch($('empty'), d.initialized
         ? '<strong>现在没有在跑的任务</strong>新任务派出后会出现在这里'
-        : '<strong>还没有开始编排</strong>在会话里输入 $dispatch 后，任务会出现在这里');
+        : '<strong>还没有开始编排</strong>在会话里输入 $project-manager 后，任务会出现在这里');
     }
 
     show($('sec-folds'), d.folds.length > 0);
@@ -2706,7 +2706,7 @@ class BoardServer(http.server.ThreadingHTTPServer):
 
 
 class BoardHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "dispatch-board"
+    server_version = "pm-board"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - quiet by design
         return
@@ -2948,7 +2948,7 @@ def _is_our_board(info: Dict[str, Any]) -> bool:
 
 def _looks_like_board(pid: int) -> bool:
     proc = subprocess.run(["ps", "-p", str(pid), "-o", "command="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    return "dispatch_ui.py" in proc.stdout.decode("utf-8", errors="replace")
+    return "pm_ui.py" in proc.stdout.decode("utf-8", errors="replace")
 
 
 @contextlib.contextmanager
@@ -3105,7 +3105,7 @@ def run_board(
 
 
 def serve_command(args: argparse.Namespace, *, common_dir: pathlib.Path, cwd: pathlib.Path) -> Optional[Dict[str, Any]]:
-    """Entry point for `dispatch_ctl.py serve`."""
+    """Entry point for `pm_ctl.py serve`."""
     if args.stop:
         return stop_board(common_dir)
     if args.status:
@@ -3118,12 +3118,12 @@ def serve_command(args: argparse.Namespace, *, common_dir: pathlib.Path, cwd: pa
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="dispatch live board server (use `dispatch_ctl.py serve` instead).")
+    parser = argparse.ArgumentParser(description="project-manager live board server (use `pm_ctl.py serve` instead).")
     parser.add_argument("--common-dir", required=True)
     parser.add_argument("--cwd")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--state-file", action="store_true", help="Record this instance in <common-dir>/dispatch/ui.json.")
+    parser.add_argument("--state-file", action="store_true", help="Record this instance in <common-dir>/pm/ui.json.")
     args = parser.parse_args(argv)
     try:
         run_board(

@@ -91,5 +91,5 @@ agent 会走能通过的最短路，有两条路时它只能去猜。
 |---|---|
 | 编写、修改、评审或精简指令（根指令、skill、rule、agent 定义、常驻 prompt） | [references/instructions.md](references/instructions.md) |
 | 编写或修改给 agent 调用的工具 | [references/tools.md](references/tools.md) |
-| 设计哪些内容常驻、哪些按需读取，skill 的结构与 description | [references/context.md](references/context.md) |
+| 设计常驻/按需上下文、skill 结构与 description、subagent 边界及资源预算 | [references/context.md](references/context.md) |
 | 判断一次 harness 改动有没有用，或对存量内容做到期审计 | [references/evaluation.md](references/evaluation.md) |

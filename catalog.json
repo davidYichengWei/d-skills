@@ -51,7 +51,7 @@
       "skills": [
         {
           "name": "t3-setup",
-          "summary": "生成/校验 ~/.config/t3-collab/config.json，配置各厂商 standard / heavy 档位与默认分工"
+          "summary": "生成或校验 ~/.config/t3-collab/config.json，配置模型档位、默认分工与巡检"
         },
         {
           "name": "t3-council",
@@ -70,8 +70,8 @@
           "summary": "T3 多模型协作总入口，串联 council → impl → verify → ship/PR → correct 自主推进到底"
         },
         {
-          "name": "dispatch",
-          "summary": "持久化控制面编排模式：主会话不写代码，用独立 worktree 并发调度多任务并经 Merge Train 串行合入"
+          "name": "project-manager",
+          "summary": "通过 T3 线程协调独立 worktree、串行合入和部署，并跟踪巡检与任务收尾"
         }
       ]
     },
@@ -148,6 +148,10 @@
         {
           "name": "align",
           "summary": "动手前复述目标与问题边界，确认理解没偏"
+        },
+        {
+          "name": "pareto",
+          "summary": "找出可以直接做且不牺牲现有目标的改进，说明剩下的取舍"
         },
         {
           "name": "go",

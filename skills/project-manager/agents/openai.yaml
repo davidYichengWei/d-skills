@@ -1,0 +1,6 @@
+interface:
+  display_name: "project-manager"
+  short_description: "在 T3 Code 中开启单主控 Workbot 模式：主会话轻装常驻，按角色自动分派可见可 steer 的独立 worktree 线程，自动回调合入、Deploy Train 无阻塞上线并清理收口。"
+
+policy:
+  allow_implicit_invocation: false

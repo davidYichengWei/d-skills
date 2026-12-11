@@ -9,9 +9,9 @@ disable-model-invocation: true
 
 把方案细节和边界讲清楚后，按产物类型（代码 vs agent prompt）交给对应实现模型落地并完成自测，再由主控亲自完成代码验收、测试闭环与后续推进。
 
-**控制面叠加规则**：若当前会话已处于 `dispatch`，本次调用作为单任务 `profile: impl` 执行，主会话不得亲自改主工作区或就地跑重测试，一律走 `isolation: "worktree"` 异步派发（即使目标模型与主控同厂商亦派发独立工作树 worker；混合任务契约已锁定且写集不相交时并行派发双 worktree worker）并经 `dispatch/staging` Merge Train 合入。
+**控制面叠加规则**：若当前会话已处于 `project-manager` 主控模式，本次调用作为单任务 `profile: impl` 执行，主会话不亲自改主工作区或就地跑重测试，而是按 `project-manager` 第 2 节以 `t3_thread_launch`（自带独立 worktree）按 `workflow.implement` 分派给对应实现模型，完成后回传主会话经 `pm/staging` Merge Train 合入并清理 worktree。
 
-**工程品味底座**：若当前会话尚未加载 `t-mode`，先读取同级 `../t-mode/references/principles.md`（若当前环境未安装 `t-mode` 则跳过），将其中 10 条工程原则用于主控拆解方案、同厂商直写、审阅 diff 与验测闭环；不改变本文件的产物分流、工作区边界与控制面规则（子模型通过 `worker.md` 同步挂载同一份原则）。
+**工程品味底座**：若当前会话尚未加载 `t-mode`，先读取同级 `../t-mode/references/principles.md`（未安装 `t-mode` 则跳过），将其中 10 条工程原则用于主控拆解方案、同厂商直写、审阅 diff 与验测闭环；不改变本文件的产物分流、工作区边界与控制面规则（子模型通过 `worker.md` 同步挂载同一份原则）。
 
 ## 1. 环境与配置前置检查
 
@@ -23,7 +23,7 @@ disable-model-invocation: true
 
 - **档位**：默认使用 `standard`；参数包含 `heavy`（或「重档」「升档」）时使用 `heavy`。
 - **产物类型判定（`code` vs `prompt` vs `ui`）**：
-  - **`ui` 类**：给人看的 Web 界面设计与前端代码（HTML / CSS / JS 与交互 Demo）→ 遵循 `uiux-taste` 读取 `workflow.implement.ui`（支持 `"<alias>.<tier>"` 如 `"claude.heavy"` / `"claude.standard"`、裸别名或 `{"provider", "model", "options"}`；缺省回退 `claude.standard`），与 `dispatch` 保持单一口径；
+  - **`ui` 类**：给人看的 Web 界面设计与前端代码（HTML / CSS / JS 与交互 Demo）→ 遵循 `uiux-taste` 读取 `workflow.implement.ui`（支持 `"<alias>.<tier>"` 如 `"claude.heavy"` / `"claude.standard"`、裸别名或 `{"provider", "model", "options"}`；缺省回退 `claude.standard`），与 `project-manager` 保持单一口径；
   - **`prompt` 类**：直接给 agent/LLM 消费的指令文本——如 `SKILL.md`、`AGENTS.md`/`CLAUDE.md`、`rules/*.mdc`、`agents/*.md`、专门的 system prompt / subagent brief / review 模板文件，或以撰写/重写 prompt 文案为主的改动；
   - **`code` 类**：业务逻辑、后端接口、脚本、CLI、测试、配置等；改代码顺带微调几句普通日志或报错文案仍归 `code` 类，不强行拆分。
 - **执行模型与分流**：
@@ -32,8 +32,8 @@ disable-model-invocation: true
     - **单一类型任务** → 直接派对应模型；
     - **混合任务（代码 + prompt / 后端 + 前端）** → 先锁定双方之间的**单一接口契约文件**（落盘成一份共同引用的路径，不在多份 brief 里各自手写副本导致漂移），划死互不重叠的文件写入边界：
       - **后端 API/投影 + 消费它的前端（默认串行：先后端、再前端）**：先让后端落地并通过单测与真实数据投影核验，再把真实后端交给前端实现与浏览器回归，**禁止前端在并行期间用静态假字典长期覆写真实后端字段**；
-      - **接口稳定且验证不互相依赖的混合任务（如 `code` + `prompt`）**：**并行推进**——将至少一方派到 `isolation: "worktree"`（非 `dispatch` 模式下若某一方与 `self_vendor` 同厂商，主控可在当前工作区直接推进该方，同时异步把另一方派往 `isolation: "worktree"` 并行；`dispatch` 模式下双方均走隔离 worktree 并经 Merge Train 合入）。
-- **同厂商处理（每步独立适用）**：若该步目标模型与 `self_vendor` 相同且非 `dispatch` 模式、用户也未显式要求另起子 agent 或 `worktree` 隔离，主控直接在当前工作区推进该步实现与验证（不停下来请示），回复时一句带过即可；仅当用户明确要求另起 delegate 或隔离工作区时才派发。
+      - **接口稳定且验证不互相依赖的混合任务（如 `code` + `prompt`）**：**并行推进**——将至少一方派到 `isolation: "worktree"`（非 `project-manager` 模式下若某一方与 `self_vendor` 同厂商，主控可在当前工作区直接推进该方，同时异步把另一方派往 `isolation: "worktree"` 并行；`project-manager` 模式下双方均走独立 worktree 线程并经 Merge Train 合入）。
+- **同厂商处理（每步独立适用）**：若该步目标模型与 `self_vendor` 相同且非 `project-manager` 模式、用户也未显式要求另起子 agent 或 `worktree` 隔离，主控直接在当前工作区推进该步实现与验证（不停下来请示），回复时一句带过即可；仅当用户明确要求另起 delegate 或隔离工作区时才派发。
 
 ## 3. 准备交接上下文与基线
 
@@ -44,7 +44,7 @@ disable-model-invocation: true
 
 ## 4. 派发可写 Delegate（无依赖则并行，有依赖才串行）
 
-为每个需委派的步骤调用 `delegate_task`（传入配置中校验过的 `target: { providerInstanceId, model, options }`、`mode: "async"`、新的 `clientRequestId`；单步实现默认在当前工作区修改，混合任务并行或需要隔离实验时使用 `isolation: "worktree"`）。按返回的 `next` 等待完成，不轮询不 `sleep`；在当前工作区有子 agent 运行期间主控不修改工作区文件（子 agent 跑在独立 `worktree` 且写集不重叠时，主控可同步推进本工作区的另一半实现）。混合串行任务须等前一步返回并核对边界后再启动下一步；并行 `worktree` 子任务返回后由主控核对边界并将其增量干净合回当前工作区（`dispatch` 下走 Merge Train）。
+为每个需委派的步骤调用 `delegate_task`（传入配置中校验过的 `target: { providerInstanceId, model, options }`、`mode: "async"`、新的 `clientRequestId`；单步实现默认在当前工作区修改，混合任务并行或需要隔离实验时使用 `isolation: "worktree"`）。按返回的 `next` 等待完成，不轮询不 `sleep`；在当前工作区有子 agent 运行期间主控不修改工作区文件（子 agent 跑在独立 `worktree` 且写集不重叠时，主控可同步推进本工作区的另一半实现）。混合串行任务须等前一步返回并核对边界后再启动下一步；并行 `worktree` 子任务返回后由主控核对边界并将其增量干净合回当前工作区（`project-manager` 下走 Merge Train）。
 
 brief 必须写明以下契约：
 - **第一行**：brief 第一行写「先读 `<d-mode 目录绝对路径>/worker.md`」，那里是所有子 agent 共用的规则（门槛、阻断标准、模型限制、红线）；

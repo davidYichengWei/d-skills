@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Deterministic control-plane ledger, staging worktree, and Merge Train CLI for dispatch.
+"""Deterministic control-plane ledger, staging worktree, Merge Train, and Deploy Train CLI for project-manager.
 
-Python 3.8+ standard library only. Stores all state under <git-common-dir>/dispatch/
+Python 3.8+ standard library only. Stores all state under <git-common-dir>/pm/
 so the user's repository working tree, branch HEAD, and staging index stay clean.
 """
 
@@ -12,6 +12,7 @@ import contextlib
 import datetime
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import pathlib
@@ -21,11 +22,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
-DEFAULT_BASE_REF = "dispatch/base"
-DEFAULT_STAGING_BRANCH = "dispatch/staging"
+DEFAULT_BASE_REF = "pm/base"
+DEFAULT_STAGING_BRANCH = "pm/staging"
+VALID_LAND_MODES = ("working-tree", "ship")
+VALID_CARRIERS = ("thread_launch", "thread_fork", "delegate", "direct")
+DEFAULT_DEPLOY_LEASE_TTL = 900
 VALID_PROFILES = ("worker", "council", "research", "impl", "verify", "d-mode")
 WRITABLE_PROFILES = ("worker", "impl", "d-mode")
 VALID_TIERS = ("standard", "heavy")
@@ -73,74 +78,6 @@ LEGACY_STEP_LABELS = {"\u5408\u9f99\u96c6\u6210\u5206\u652f": STEP_LABELS["merge
 MAX_STEP_LABEL = 80
 MAX_STEP_DETAIL = 240
 MAX_STEPS_PER_TASK = 200
-_MODEL_SLUG_RE = re.compile(r"^(?:claude-|gpt-|gemini-|o[134](?:-|$)|grok-)", re.I)
-
-
-def _load_t3_collab_models() -> Optional[Dict[str, set]]:
-    """Read configured standard/heavy model slugs from ~/.config/t3-collab/config.json."""
-    env_path = os.environ.get("T3_COLLAB_CONFIG")
-    if env_path is not None:
-        if not env_path.strip():
-            return None
-        cfg_path = pathlib.Path(env_path)
-    else:
-        cfg_path = pathlib.Path.home() / ".config" / "t3-collab" / "config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    models = data.get("models") if isinstance(data, dict) else None
-    if not isinstance(models, dict):
-        return None
-    by_tier: Dict[str, set] = {"standard": set(), "heavy": set()}
-    for entry in models.values():
-        if not isinstance(entry, dict):
-            continue
-        for tier in VALID_TIERS:
-            slot = entry.get(tier)
-            if isinstance(slot, dict) and isinstance(slot.get("model"), str) and slot["model"].strip():
-                by_tier[tier].add(slot["model"].strip().lower())
-    wf_impl = (data.get("workflow") or {}).get("implement") if isinstance(data.get("workflow"), dict) else None
-    ui_spec = wf_impl.get("ui") if isinstance(wf_impl, dict) else None
-    ui_slug: Optional[str] = None
-    if isinstance(ui_spec, dict) and isinstance(ui_spec.get("model"), str) and ui_spec["model"].strip():
-        ui_slug = ui_spec["model"].strip().lower()
-    elif isinstance(ui_spec, str) and "." in ui_spec:
-        alias, ui_tier = ui_spec.split(".", 1)
-        slot = (models.get(alias.strip()) or {}).get(ui_tier.strip()) if isinstance(models.get(alias.strip()), dict) else None
-        if isinstance(slot, dict) and isinstance(slot.get("model"), str) and slot["model"].strip():
-            ui_slug = slot["model"].strip().lower()
-    if ui_slug:
-        for tier in VALID_TIERS:
-            by_tier[tier].add(ui_slug)
-    return by_tier if any(by_tier.values()) else None
-
-
-def validate_configured_model(raw_model: Optional[str], tier: str = "standard", override: bool = False) -> None:
-    """Reject concrete model slugs that drift from the active t3-collab/config.json tier."""
-    if override or not raw_model:
-        return
-    by_tier = _load_t3_collab_models()
-    if not by_tier:
-        return
-    tier_key = tier if tier in VALID_TIERS else "standard"
-    allowed = by_tier.get(tier_key) or set()
-    if not allowed:
-        return
-    for token in model_names(raw_model):
-        slug = token.rsplit("/", 1)[-1].strip()
-        if not slug or not _MODEL_SLUG_RE.match(slug):
-            continue
-        if slug.lower() not in allowed:
-            raise OrchError(
-                f"model {token!r} is not configured for tier {tier_key!r} in t3-collab/config.json",
-                hint=(
-                    f"Active {tier_key} models: {', '.join(sorted(allowed))}. "
-                    "Use the configured model, pass --tier heavy, or pass --override-model for a deliberate override."
-                ),
-            )
 
 # Sub-agents working inside one task (writer, reviewers, fix rounds, council members). The control
 # plane records one entry per delegate_task with `agent-add` and closes it with `agent-update`.
@@ -293,7 +230,7 @@ def resolve_repo_paths(repo_arg: Optional[str]) -> Tuple[pathlib.Path, pathlib.P
 
 
 def state_dir_for(common_dir: pathlib.Path) -> pathlib.Path:
-    return common_dir / "dispatch"
+    return common_dir / "pm"
 
 
 def ledger_path_for(common_dir: pathlib.Path) -> pathlib.Path:
@@ -321,8 +258,8 @@ def load_ledger(common_dir: pathlib.Path) -> Dict[str, Any]:
     path = ledger_path_for(common_dir)
     if not path.is_file():
         raise OrchError(
-            f"dispatch ledger not initialized: {path}",
-            hint="Run: python3 dispatch_ctl.py init",
+            f"project-manager ledger not initialized: {path}",
+            hint="Run: python3 pm_ctl.py init",
         )
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -380,7 +317,7 @@ def snapshot_working_tree(repo: pathlib.Path) -> str:
     Copies the real worktree index into a temporary index file so Git's stat cache is preserved
     (keeping large repos fast while never modifying the user's real staging area).
     """
-    fd, tmp_idx = tempfile.mkstemp(prefix="dispatch-idx-")
+    fd, tmp_idx = tempfile.mkstemp(prefix="pm-idx-")
     os.close(fd)
     try:
         real_idx_raw = run_git(["rev-parse", "--git-path", "index"], cwd=repo).stdout.strip()
@@ -403,12 +340,21 @@ def snapshot_working_tree(repo: pathlib.Path) -> str:
             os.unlink(tmp_idx)
 
 
-def create_snapshot_commit(repo: pathlib.Path, parent_sha: str, tree_sha: str, message: str) -> str:
+def _commit_env(repo: pathlib.Path) -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("GIT_AUTHOR_NAME", "dispatch")
-    env.setdefault("GIT_AUTHOR_EMAIL", "dispatch@local")
-    env.setdefault("GIT_COMMITTER_NAME", "dispatch")
-    env.setdefault("GIT_COMMITTER_EMAIL", "dispatch@local")
+    has_name = bool(run_git(["config", "--get", "user.name"], cwd=repo, check=False).stdout.strip())
+    has_email = bool(run_git(["config", "--get", "user.email"], cwd=repo, check=False).stdout.strip())
+    if not has_name:
+        env.setdefault("GIT_AUTHOR_NAME", "project-manager")
+        env.setdefault("GIT_COMMITTER_NAME", "project-manager")
+    if not has_email:
+        env.setdefault("GIT_AUTHOR_EMAIL", "project-manager@local")
+        env.setdefault("GIT_COMMITTER_EMAIL", "project-manager@local")
+    return env
+
+
+def create_snapshot_commit(repo: pathlib.Path, parent_sha: str, tree_sha: str, message: str) -> str:
+    env = _commit_env(repo)
     proc = run_git(
         ["commit-tree", tree_sha, "-p", parent_sha, "-m", message],
         cwd=repo,
@@ -586,7 +532,7 @@ def home_unshared_files(ledger: Dict[str, Any], home_wt: pathlib.Path) -> List[s
     """Every file where the home worktree differs from what a freshly synced worker starts from.
 
     Wider than `home_drift`: hand edits made before an earlier landing still count, because
-    dispatch/staging never picked them up and a worker touching the same file would collide.
+    pm/staging never picked them up and a worker touching the same file would collide.
     """
     cursor_tree = rev_parse(home_wt, f"{land_cursor(ledger, home_wt)}^{{tree}}")
     live_tree = snapshot_working_tree(home_wt)
@@ -608,9 +554,9 @@ def land_increment(
     *,
     force: bool = False,
 ) -> Dict[str, Any]:
-    """Lay `handed_off_sha..dispatch/staging` onto the home worktree; the caller holds the state lock and saves.
+    """Lay `handed_off_sha..pm/staging` onto the home worktree; the caller holds the state lock and saves.
 
-    Never rewrites dispatch/base or dispatch/staging, never touches the user's index, and never
+    Never rewrites pm/base or pm/staging, never touches the user's index, and never
     overwrites a file the user edited by hand: it pauses instead, with the reason recorded on the
     ledger and on every task still waiting. `force` skips the two pauses (something staged, a
     hand-edited file in the way) but the change must still apply cleanly as it is.
@@ -719,14 +665,41 @@ def try_land(ledger: Dict[str, Any], home_wt: pathlib.Path) -> Dict[str, Any]:
 # ---- deployment tracking ---------------------------------------------------------------------------
 
 
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime.datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def active_deploy_lease(ledger: Dict[str, Any], now: Optional[datetime.datetime] = None) -> Optional[Dict[str, Any]]:
+    lease = ledger.get("deploy_lease")
+    if not isinstance(lease, dict) or not lease.get("lease_id"):
+        return None
+    exp = _parse_iso_utc(lease.get("expires_at"))
+    cur = now or datetime.datetime.now(datetime.timezone.utc)
+    if exp is not None and cur >= exp:
+        return None
+    return lease
+
+
 def deploy_overview(ledger: Dict[str, Any], repo: pathlib.Path) -> Dict[str, Any]:
-    """How far dispatch/staging is ahead of what was last marked deployed; one source for the CLI and the board."""
+    """How far pm/staging is ahead of what was last marked deployed; one source for the CLI and the board."""
     tasks = [t for t in (ledger.get("tasks") or []) if isinstance(t, dict)]
     staging_branch = ledger["staging_branch"]
     staging_sha = rev_parse(repo, staging_branch)
     base_sha = rev_parse(repo, ledger["base_sha"])
     deployed = ledger.get("deployed_sha") or None
-    tracked = bool(deployed or ledger.get("deploy_target"))
+    lease = active_deploy_lease(ledger)
+    tracked = bool(deployed or ledger.get("deploy_target") or lease)
     stale = False
     since = base_sha
     if deployed:
@@ -789,8 +762,10 @@ def deploy_overview(ledger: Dict[str, Any], repo: pathlib.Path) -> Dict[str, Any
         "undeployed_reverts": undeployed_reverts,
         "undeployed_commits": sorted(ahead),
         "blocking_downstream": blocking,
-        # a whole milestone: something new to ship, and nothing unfinished still building on it
-        "ready_to_deploy": bool(changes) and not blocking,
+        "active_lease": lease,
+        "last_deploy_error": ledger.get("last_deploy_error") or None,
+        # a whole milestone: something new to ship, nothing unfinished building on it, and no active deploy lock
+        "ready_to_deploy": bool(changes) and not blocking and lease is None,
         "up_to_date": not changes,
     }
 
@@ -1475,11 +1450,37 @@ def ensure_staging_worktree(repo: pathlib.Path, common_dir: pathlib.Path, stagin
 
 
 def unlanded_commits(ledger: Dict[str, Any], repo: pathlib.Path) -> List[Dict[str, str]]:
-    """Merged commits on dispatch/staging that the home worktree does not hold yet."""
+    """Merged commits on pm/staging that the home worktree does not hold yet."""
     staging_branch = ledger["staging_branch"]
     if not ref_exists(repo, staging_branch):
         return []
     return staging_commits(repo, land_cursor(ledger, repo), staging_branch)
+
+
+def _default_carrier(profile: str) -> str:
+    if profile == "d-mode":
+        return "thread_fork"
+    if profile in ("worker", "impl"):
+        return "thread_launch"
+    return "delegate"
+
+
+def _apply_init_meta(ledger: Dict[str, Any], args: argparse.Namespace) -> None:
+    if getattr(args, "land_mode", None):
+        ledger["land_mode"] = args.land_mode
+    else:
+        ledger.setdefault("land_mode", "working-tree")
+    if getattr(args, "main_thread_id", None):
+        ledger["main_thread_id"] = args.main_thread_id
+    gid = getattr(args, "group_id", None)
+    gname = getattr(args, "group_name", None)
+    if gid or gname:
+        group = dict(ledger.get("thread_group") or {})
+        if gid:
+            group["id"] = gid
+        if gname:
+            group["name"] = gname
+        ledger["thread_group"] = group
 
 
 def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1494,6 +1495,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
                 home_wt = home_worktree_from_ledger(existing, cur_wt)
                 staging_wt = ensure_staging_worktree(home_wt, common_dir, existing["staging_branch"])
                 existing["staging_wt"] = str(staging_wt)
+                _apply_init_meta(existing, args)
                 save_ledger(common_dir, existing)
                 drift = home_drift(existing, home_wt)
                 return {
@@ -1501,6 +1503,9 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
                     "home_worktree": str(home_wt),
                     "main_worktree": str(home_wt),
                     "primary_worktree": str(primary_wt),
+                    "land_mode": existing.get("land_mode", "working-tree"),
+                    "main_thread_id": existing.get("main_thread_id"),
+                    "thread_group": existing.get("thread_group"),
                     "base_ref": existing["base_ref"],
                     "base_sha": existing["base_sha"],
                     "staging_branch": existing["staging_branch"],
@@ -1515,7 +1520,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
             if old_commits and not args.force:
                 raise OrchError(
                     f"refusing --reset: {len(old_commits)} merged commit(s) on {existing['staging_branch']} have not been handed off",
-                    hint="Run `handoff --mode working-tree` (or inspect commits) first, or pass --reset --force to discard.",
+                    hint="Run `handoff --mode working-tree` (or `ship-mark`) first, or pass --reset --force to discard.",
                     details={"unhanded_off_commits": old_commits},
                 )
 
@@ -1527,7 +1532,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
         if dirty:
             tree_sha = snapshot_working_tree(home_wt)
             base_sha = create_snapshot_commit(
-                home_wt, orig_head, tree_sha, "dispatch: baseline snapshot of home working tree"
+                home_wt, orig_head, tree_sha, "pm: baseline snapshot of home working tree"
             )
         else:
             base_sha = orig_head
@@ -1550,6 +1555,9 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
             "main_worktree": str(home_wt),
             "primary_worktree": str(primary_wt),
             "common_dir": str(common_dir),
+            "land_mode": getattr(args, "land_mode", None) or "working-tree",
+            "main_thread_id": getattr(args, "main_thread_id", None),
+            "thread_group": None,
             "orig_branch": orig_branch,
             "orig_head": orig_head,
             "base_ref": base_ref,
@@ -1561,15 +1569,21 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
             "home_expected_tree": rev_parse(home_wt, f"{base_sha}^{{tree}}"),
             "deployed_sha": None,
             "deploy_target": None,
+            "deploy_lease": None,
+            "last_deploy_error": None,
             "tasks": [],
             "attention": [],
         }
+        _apply_init_meta(ledger, args)
         save_ledger(common_dir, ledger)
         return {
             "already_initialized": False,
             "home_worktree": str(home_wt),
             "main_worktree": str(home_wt),
             "primary_worktree": str(primary_wt),
+            "land_mode": ledger["land_mode"],
+            "main_thread_id": ledger.get("main_thread_id"),
+            "thread_group": ledger.get("thread_group"),
             "orig_branch": orig_branch,
             "orig_head": orig_head[:12],
             "base_ref": base_ref,
@@ -1620,17 +1634,20 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
                 "id": t["id"],
                 "title": t["title"],
                 "profile": t.get("profile", "worker"),
+                "carrier": t.get("carrier") or _default_carrier(t.get("profile", "worker")),
                 "tier": t.get("tier", "standard"),
                 "phase": t.get("phase"),
                 "model": t.get("model"),
                 "write_set": t.get("write_set") or [],
                 "depends_on": t.get("depends_on") or [],
                 "child_thread": t.get("child_thread"),
+                "thread_link": t.get("thread_link"),
                 "task_handle": t.get("task_handle"),
                 "worktree": wt_path,
                 "worktree_exists": wt_exists,
                 "worktree_dirty": wt_dirty,
                 "worktree_head": wt_head[:12] if wt_head else None,
+                "worktree_cleaned_at": t.get("worktree_cleaned_at"),
                 "worker_synced": bool(t.get("worker_synced")),
                 "pending_deltas": len(t.get("deltas") or []),
                 "deltas": t.get("deltas") or [],
@@ -1657,6 +1674,9 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
         "home_worktree": str(home_wt),
         "main_worktree": str(home_wt),
         "primary_worktree": str(primary_wt),
+        "land_mode": ledger.get("land_mode", "working-tree"),
+        "main_thread_id": ledger.get("main_thread_id"),
+        "thread_group": ledger.get("thread_group"),
         "base_ref": base_ref,
         "base_sha": ledger["base_sha"][:12],
         "base_is_snapshot": ledger.get("base_is_snapshot", False),
@@ -1685,7 +1705,7 @@ def cmd_check_conflicts(args: argparse.Namespace) -> Dict[str, Any]:
     ledger = load_ledger(common_dir)
     requested = [normalize_pattern(p) for p in args.write_set]
     overlaps = find_overlaps(ledger.get("tasks") or [], requested, exclude_task_id=args.exclude)
-    # the user's own hand edits in the home worktree: workers start from dispatch/staging and never see
+    # the user's own hand edits in the home worktree: workers start from pm/staging and never see
     # them, so a task that writes one of these files would collide when its change is laid back
     home_wt = home_worktree_from_ledger(ledger, cur_wt)
     try:
@@ -1725,7 +1745,6 @@ def cmd_task_add(args: argparse.Namespace) -> Dict[str, Any]:
                 details={"overlaps": overlaps},
             )
         staging_sha = rev_parse(home_wt, ledger["staging_branch"])
-        validate_configured_model(args.model, args.tier, override=bool(getattr(args, "override_model", False)))
         phase = args.phase or (
             "council"
             if args.profile == "council"
@@ -1742,12 +1761,14 @@ def cmd_task_add(args: argparse.Namespace) -> Dict[str, Any]:
             "id": tid,
             "title": args.title,
             "profile": args.profile,
+            "carrier": getattr(args, "carrier", None) or _default_carrier(args.profile),
             "tier": args.tier,
             "phase": phase,
             "model": args.model,
             "write_set": write_set,
             "depends_on": list(args.depends_on or []),
             "child_thread": args.child_thread,
+            "thread_link": getattr(args, "thread_link", None),
             "task_handle": args.task_handle,
             "worktree": str(pathlib.Path(args.worktree).resolve()) if args.worktree else None,
             "branch": args.branch,
@@ -1794,17 +1815,16 @@ def cmd_task_update(args: argparse.Namespace) -> Dict[str, Any]:
                 task["started_at"] = now
         if args.profile is not None:
             task["profile"] = args.profile
+        if getattr(args, "carrier", None) is not None:
+            task["carrier"] = args.carrier
         if args.tier is not None:
             task["tier"] = args.tier
         if args.model is not None:
-            validate_configured_model(
-                args.model,
-                task.get("tier") or "standard",
-                override=bool(getattr(args, "override_model", False)),
-            )
             task["model"] = args.model
         if args.child_thread is not None:
             task["child_thread"] = args.child_thread
+        if getattr(args, "thread_link", None) is not None:
+            task["thread_link"] = args.thread_link
         if args.task_handle is not None:
             task["task_handle"] = args.task_handle
         if args.worktree is not None:
@@ -1872,7 +1892,7 @@ def _extract_worktree_patch_checked(
         raise OrchError(
             f"worker worktree {worker_wt} HEAD ({worker_head[:12]}) is not based on expected worker_base_sha ({expected_base_sha[:12]})",
             hint=(
-                "The worker likely skipped `sync-worker`, so diffing against dispatch/staging would silently revert "
+                "The worker likely skipped `sync-worker`, so diffing against pm/staging would silently revert "
                 "baseline or prior merged edits. Re-run the worker after `sync-worker`, or pass an explicit --base-sha."
             ),
             details={"worker_head": worker_head, "expected_base_sha": expected_base_sha},
@@ -1947,7 +1967,7 @@ def cmd_sync_worker(args: argparse.Namespace) -> Dict[str, Any]:
                 run_git(["clean", "-fd"], cwd=cur_wt)
                 raise OrchError(
                     f"conflict carrying prior changes from {args.carry_from} onto {target_sha[:12]}",
-                    hint="Inspect conflicting files against latest dispatch/staging and reconcile manually or via dedicated worker.",
+                    hint="Inspect conflicting files against latest pm/staging and reconcile manually or via dedicated worker.",
                     details={
                         "conflict": True,
                         "conflicting_files": unmerged or carry_files,
@@ -2011,7 +2031,7 @@ def _extract_worker_patch(
         if not explicit_base and target_sha != base_sha and not is_ancestor(home_wt, base_sha, target_sha):
             raise OrchError(
                 f"ref '{worker_source}' ({target_sha[:12]}) does not descend from worker_base_sha ({base_sha[:12]})",
-                hint="Pass an explicit --base-sha or rebase the branch onto dispatch/staging first.",
+                hint="Pass an explicit --base-sha or rebase the branch onto pm/staging first.",
             )
         files = [
             line.strip()
@@ -2069,6 +2089,124 @@ def _check_self_merge(task: Dict[str, Any], args: argparse.Namespace) -> None:
         refuse("source", f"--self merges only the worktree recorded for {tid}", "Drop --from, or run from the worktree sync-worker bound to this task.")
 
 
+def _remove_task_worktree(
+    ledger: Dict[str, Any],
+    home_wt: pathlib.Path,
+    primary_wt: pathlib.Path,
+    task: Dict[str, Any],
+    *,
+    force: bool = False,
+    expected_patch_sha256: Optional[str] = None,
+    explicit_worktree: Optional[str] = None,
+) -> Dict[str, Any]:
+    wt_raw = explicit_worktree or task.get("worktree")
+    if not wt_raw:
+        return {"removed": False, "reason": "no_worktree_recorded"}
+    wt_path = pathlib.Path(wt_raw).resolve()
+    protected = {home_wt.resolve(), primary_wt.resolve()}
+    if ledger.get("staging_wt"):
+        protected.add(pathlib.Path(ledger["staging_wt"]).resolve())
+    if wt_path in protected:
+        raise OrchError(
+            f"refusing to remove protected worktree: {wt_path}",
+            hint="Only isolated task worktrees may be removed via cleanup-worktree.",
+        )
+
+    phase = task.get("phase")
+    branch_to_delete: Optional[str] = task.get("branch")
+    if wt_path.exists():
+        if not force:
+            if phase not in ("merged", "done", "cancelled"):
+                raise OrchError(
+                    f"refusing to remove active worktree for {task['id']} (phase={phase})",
+                    hint="Merge or cancel the task first, or pass --force to discard.",
+                )
+            if phase == "merged":
+                expected = expected_patch_sha256 or task.get("merged_patch_sha256")
+                base_sha = task.get("worker_base_sha")
+                if base_sha and ref_exists(home_wt, f"{base_sha}^{{commit}}"):
+                    _, current_patch, _ = _extract_worker_patch(str(wt_path), home_wt, base_sha, False)
+                    if current_patch:
+                        cur_sha = hashlib.sha256(current_patch).hexdigest()
+                        if not expected or cur_sha != expected:
+                            raise OrchError(
+                                f"worktree for {task['id']} has unmerged edits made after merge: {wt_path}",
+                                hint="Re-merge the new edits first, or pass --force to discard them.",
+                            )
+                elif is_dirty(wt_path):
+                    raise OrchError(
+                        f"worktree for {task['id']} is dirty and cannot be verified against merge baseline: {wt_path}",
+                        hint="Pass --force to discard.",
+                    )
+            elif is_dirty(wt_path):
+                raise OrchError(
+                    f"worktree for {task['id']} has uncommitted changes: {wt_path}",
+                    hint="Pass --force to discard uncommitted worktree changes.",
+                )
+        try:
+            detected_branch = current_branch_name(wt_path)
+            if detected_branch:
+                branch_to_delete = detected_branch
+        except OrchError:
+            pass
+        run_git(["worktree", "remove", "--force", str(wt_path)], cwd=home_wt, check=False)
+        if wt_path.exists():
+            shutil.rmtree(wt_path)
+    run_git(["worktree", "prune"], cwd=home_wt, check=False)
+
+    branch_deleted: Optional[str] = None
+    protected_branches = {
+        b
+        for b in (
+            ledger.get("orig_branch"),
+            ledger.get("staging_branch"),
+            ledger.get("base_ref"),
+            "master",
+            "main",
+            "HEAD",
+        )
+        if b
+    }
+    if branch_to_delete and branch_to_delete not in protected_branches:
+        checked_out = {wt.get("branch") for wt in list_worktrees(home_wt) if wt.get("branch")}
+        if branch_to_delete not in checked_out and ref_exists(home_wt, f"refs/heads/{branch_to_delete}"):
+            proc = run_git(["branch", "-D", branch_to_delete], cwd=home_wt, check=False)
+            if proc.returncode == 0:
+                branch_deleted = branch_to_delete
+
+    now = utc_now()
+    task["last_worktree"] = str(wt_path)
+    if not explicit_worktree or (task.get("worktree") and pathlib.Path(task["worktree"]).resolve() == wt_path):
+        task["worktree"] = None
+    task["worktree_cleaned_at"] = now
+    if branch_deleted:
+        task["branch_deleted"] = branch_deleted
+    task["updated_at"] = now
+    return {
+        "removed": True,
+        "worktree": str(wt_path),
+        "branch_deleted": branch_deleted,
+    }
+
+
+def cmd_cleanup_worktree(args: argparse.Namespace) -> Dict[str, Any]:
+    cur_wt, primary_wt, common_dir = resolve_repo_paths(args.repo)
+    with state_lock(common_dir):
+        ledger = load_ledger(common_dir)
+        home_wt = home_worktree_from_ledger(ledger, cur_wt)
+        task = get_task(ledger, args.task_id)
+        outcome = _remove_task_worktree(
+            ledger,
+            home_wt,
+            primary_wt,
+            task,
+            force=args.force,
+            explicit_worktree=args.worktree,
+        )
+        save_ledger(common_dir, ledger)
+        return {"task_id": task["id"], **outcome}
+
+
 def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
     cur_wt, primary_wt, common_dir = resolve_repo_paths(args.repo)
     with state_lock(common_dir):
@@ -2117,6 +2255,7 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
 
         changed_files, patch_bytes, source_kind = _extract_worker_patch(source, home_wt, base_sha, explicit_base)
 
+        expanded_write_set: List[str] = []
         if args.check_write_set:
             if not task.get("write_set"):
                 raise OrchError(
@@ -2125,14 +2264,38 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
                 )
             out_of_bounds = [f for f in changed_files if not path_allowed_by_write_set(f, task["write_set"])]
             if out_of_bounds:
-                raise OrchError(
-                    f"worker modified files outside declared write_set for {task['id']}: {', '.join(out_of_bounds)}",
-                    hint=(
-                        "Review those files; if the expansion is legitimate, extend write_set via "
-                        f"task-update {task['id']} --add-write-set ... or omit --check-write-set."
-                    ),
-                    details={"out_of_bounds": out_of_bounds, "write_set": task["write_set"]},
-                )
+                if getattr(args, "allow_disjoint_expansion", False):
+                    overlaps = find_overlaps(ledger["tasks"], out_of_bounds, exclude_task_id=task["id"])
+                    drift_overlaps = []
+                    if ledger.get("land_mode", "working-tree") == "working-tree":
+                        drift = home_drift(ledger, home_wt)
+                        drift_overlaps = [f for f in out_of_bounds if f in set(drift.get("changed_files") or [])]
+                    if overlaps or drift_overlaps:
+                        raise OrchError(
+                            f"expanded files outside write_set for {task['id']} collide with active work: {', '.join(out_of_bounds)}",
+                            hint="Coordinate the overlapping files with the conflicting task or user hand-edits before merging.",
+                            details={
+                                "out_of_bounds": out_of_bounds,
+                                "overlaps": overlaps,
+                                "home_drift_overlaps": drift_overlaps,
+                            },
+                        )
+                    existing_ws = list(task.get("write_set") or [])
+                    for f in out_of_bounds:
+                        norm = normalize_pattern(f)
+                        if norm not in existing_ws:
+                            existing_ws.append(norm)
+                            expanded_write_set.append(norm)
+                    task["write_set"] = existing_ws
+                else:
+                    raise OrchError(
+                        f"worker modified files outside declared write_set for {task['id']}: {', '.join(out_of_bounds)}",
+                        hint=(
+                            "Review those files; if the expansion is legitimate, extend write_set via "
+                            f"task-update {task['id']} --add-write-set ... or pass --allow-disjoint-expansion."
+                        ),
+                        details={"out_of_bounds": out_of_bounds, "write_set": task["write_set"]},
+                    )
 
         if not patch_bytes:
             if source_kind == "ref" and not args.allow_empty:
@@ -2165,7 +2328,7 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
             raise OrchError(
                 f"merge conflict integrating {task['id']} into {ledger['staging_branch']}",
                 hint=(
-                    f"Staging worktree was kept clean. Dispatch an Optimistic Retry worker synced to "
+                    f"Staging worktree was kept clean. Sync the task worktree to "
                     f"{ledger['staging_branch']} via sync-worker to resolve conflicts and re-verify."
                 ),
                 details={
@@ -2185,20 +2348,19 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
                 "task_id": task["id"],
                 "source_kind": source_kind,
                 "changed_files": changed_files,
+                "expanded_write_set": expanded_write_set,
                 "diffstat": diffstat,
             }
 
-        commit_msg = args.message or f"dispatch({task['id']}): {task['title']}"
-        env = os.environ.copy()
-        env.setdefault("GIT_AUTHOR_NAME", "dispatch")
-        env.setdefault("GIT_AUTHOR_EMAIL", "dispatch@local")
-        env.setdefault("GIT_COMMITTER_NAME", "dispatch")
-        env.setdefault("GIT_COMMITTER_EMAIL", "dispatch@local")
+        commit_msg = args.message or f"pm({task['id']}): {task['title']}"
+        env = _commit_env(staging_wt)
         run_git(["commit", "--no-verify", "-m", commit_msg], cwd=staging_wt, env=env)
         new_sha = rev_parse(staging_wt, "HEAD")
+        patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
 
         task["merge_commit"] = new_sha[:12]
         task["merge_commit_full"] = new_sha
+        task["merged_patch_sha256"] = patch_sha256
         task["merged_files"] = changed_files
         now = utc_now()
         ensure_steps(task)
@@ -2210,7 +2372,7 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
             task.pop(key, None)
         _clear_land_block(task)
         task["updated_at"] = now
-        result = {
+        result: Dict[str, Any] = {
             "merged": True,
             "task_id": task["id"],
             "merge_commit": new_sha[:12],
@@ -2221,10 +2383,25 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
             "changed_files": changed_files,
             "diffstat": diffstat,
         }
+        if expanded_write_set:
+            result["expanded_write_set"] = expanded_write_set
         # the merge itself is done and stays done; laying it onto the home worktree may have to wait
         save_ledger(common_dir, ledger)
-        if args.auto_handoff:
+        do_auto_handoff = args.auto_handoff
+        if do_auto_handoff is None:
+            do_auto_handoff = ledger.get("land_mode", "working-tree") != "ship"
+        if do_auto_handoff:
             result["auto_handoff"] = try_land(ledger, home_wt)
+            save_ledger(common_dir, ledger)
+        if getattr(args, "cleanup_worktree", False) and source_kind == "worktree":
+            result["worktree_cleanup"] = _remove_task_worktree(
+                ledger,
+                home_wt,
+                primary_wt,
+                task,
+                expected_patch_sha256=patch_sha256,
+                explicit_worktree=source,
+            )
             save_ledger(common_dir, ledger)
         return result
 
@@ -2284,7 +2461,7 @@ def cmd_handoff(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def cmd_revert(args: argparse.Namespace) -> Dict[str, Any]:
-    """Take one merged task back out of dispatch/staging with a revert commit (history is kept)."""
+    """Take one merged task back out of pm/staging with a revert commit (history is kept)."""
     cur_wt, _, common_dir = resolve_repo_paths(args.repo)
     with state_lock(common_dir):
         ledger = load_ledger(common_dir)
@@ -2294,7 +2471,7 @@ def cmd_revert(args: argparse.Namespace) -> Dict[str, Any]:
         if not merge_sha or task.get("reverted_at"):
             raise OrchError(
                 f"{task['id']} has no merged commit to revert" + (" (already reverted)" if task.get("reverted_at") else ""),
-                hint="Only a task merged into dispatch/staging can be reverted, once.",
+                hint="Only a task merged into pm/staging can be reverted, once.",
             )
         staging_branch = ledger["staging_branch"]
         if not is_ancestor(home_wt, merge_sha, staging_branch):
@@ -2308,11 +2485,7 @@ def cmd_revert(args: argparse.Namespace) -> Dict[str, Any]:
                 f"staging worktree is dirty: {staging_wt}",
                 hint=f"staging-wt is reserved for Merge Train only. Inspect: git -C {staging_wt} status",
             )
-        env = os.environ.copy()
-        env.setdefault("GIT_AUTHOR_NAME", "dispatch")
-        env.setdefault("GIT_AUTHOR_EMAIL", "dispatch@local")
-        env.setdefault("GIT_COMMITTER_NAME", "dispatch")
-        env.setdefault("GIT_COMMITTER_EMAIL", "dispatch@local")
+        env = _commit_env(staging_wt)
         proc = run_git(["revert", "--no-edit", merge_sha], cwd=staging_wt, env=env, check=False)
         if proc.returncode != 0:
             unmerged = [
@@ -2325,7 +2498,7 @@ def cmd_revert(args: argparse.Namespace) -> Dict[str, Any]:
             run_git(["clean", "-fd"], cwd=staging_wt)
             raise OrchError(
                 f"cannot revert {task['id']} cleanly: later merges build on it",
-                hint="Staging worktree was kept clean. Dispatch a worker to undo the change on top of the latest dispatch/staging instead.",
+                hint="Staging worktree was kept clean. Dispatch a worker to undo the change on top of the latest pm/staging instead.",
                 details={"conflict": True, "conflicting_files": unmerged or task.get("merged_files") or [], "git_stderr": proc.stderr.strip()},
             )
         new_sha = rev_parse(staging_wt, "HEAD")
@@ -2365,6 +2538,170 @@ def cmd_deploy_status(args: argparse.Namespace) -> Dict[str, Any]:
     return view
 
 
+def cmd_deploy_claim(args: argparse.Namespace) -> Dict[str, Any]:
+    """Claim an exclusive non-blocking deploy lease for the current pm/staging milestone."""
+    cur_wt, _, common_dir = resolve_repo_paths(args.repo)
+    ttl = max(30, int(args.ttl or DEFAULT_DEPLOY_LEASE_TTL))
+    with state_lock(common_dir):
+        ledger = load_ledger(common_dir)
+        home_wt = home_worktree_from_ledger(ledger, cur_wt)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        stale_lease = ledger.get("deploy_lease")
+        if stale_lease and active_deploy_lease(ledger, now_dt) is None:
+            ledger["deploy_lease"] = None
+            save_ledger(common_dir, ledger)
+        overview = deploy_overview(ledger, home_wt)
+        active = overview.get("active_lease")
+        if active:
+            return {
+                "claimed": False,
+                "reason": "deploy_in_progress",
+                "will_coalesce": True,
+                "active_lease": active,
+                "staging_sha": overview["staging_sha"],
+                "undeployed_count": overview["undeployed_count"],
+                "undeployed_tasks": overview["undeployed_tasks"],
+            }
+        if overview["up_to_date"]:
+            return {
+                "claimed": False,
+                "reason": "up_to_date",
+                "deployed_sha": overview["deployed_sha"],
+                "staging_sha": overview["staging_sha"],
+            }
+        if overview["blocking_downstream"]:
+            return {
+                "claimed": False,
+                "reason": "blocked_by_downstream",
+                "blocking_downstream": overview["blocking_downstream"],
+                "undeployed_tasks": overview["undeployed_tasks"],
+            }
+        target = _clean_text(args.target, MAX_AGENT_TITLE) if args.target else (ledger.get("deploy_target") or "default")
+        holder = _clean_text(args.holder, MAX_AGENT_TITLE) if args.holder else "main"
+        lease_id = f"dep-{uuid.uuid4().hex[:10]}"
+        lease = {
+            "lease_id": lease_id,
+            "holder": holder,
+            "target": target,
+            "target_sha": overview["staging_sha_full"],
+            "target_sha_short": overview["staging_sha"],
+            "started_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires_at": (now_dt + datetime.timedelta(seconds=ttl)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        ledger["deploy_lease"] = lease
+        ledger["deploy_target"] = target
+        save_ledger(common_dir, ledger)
+        return {
+            "claimed": True,
+            "lease": lease,
+            "deploy_sha": overview["staging_sha_full"],
+            "deploy_sha_short": overview["staging_sha"],
+            "staging_wt": ledger.get("staging_wt"),
+            "undeployed_tasks": overview["undeployed_tasks"],
+            "undeployed_reverts": overview["undeployed_reverts"],
+        }
+
+
+def cmd_deploy_finish(args: argparse.Namespace) -> Dict[str, Any]:
+    """Complete a claimed deploy lease and report whether new merges arrived mid-deploy."""
+    cur_wt, _, common_dir = resolve_repo_paths(args.repo)
+    with state_lock(common_dir):
+        ledger = load_ledger(common_dir)
+        home_wt = home_worktree_from_ledger(ledger, cur_wt)
+        lease = ledger.get("deploy_lease")
+        if not isinstance(lease, dict) or lease.get("lease_id") != args.lease_id:
+            raise OrchError(
+                f"no matching deploy lease: {args.lease_id}",
+                hint="Inspect active lease via `deploy-status` or record manually via `deploy-mark`.",
+            )
+        staging_branch = ledger["staging_branch"]
+        sha_ref = args.sha or lease["target_sha"]
+        if not ref_exists(home_wt, f"{sha_ref}^{{commit}}"):
+            raise OrchError(f"not a commit: {sha_ref}")
+        sha = rev_parse(home_wt, f"{sha_ref}^{{commit}}")
+        if not is_ancestor(home_wt, sha, staging_branch) or not is_ancestor(home_wt, ledger["base_sha"], sha):
+            raise OrchError(f"{sha[:12]} is not on {staging_branch}")
+        ledger["deployed_sha"] = sha
+        ledger["deployed_at"] = utc_now()
+        ledger["deploy_target"] = lease["target"]
+        ledger["deploy_lease"] = None
+        ledger["last_deploy_error"] = None
+        save_ledger(common_dir, ledger)
+        overview = deploy_overview(ledger, home_wt)
+        return {
+            "finished": True,
+            "lease_id": args.lease_id,
+            "target": lease["target"],
+            "deployed_sha": sha[:12],
+            "deployed_sha_full": sha,
+            "needs_follow_on_deploy": overview["ready_to_deploy"],
+            "undeployed_count": overview["undeployed_count"],
+            "undeployed_tasks": overview["undeployed_tasks"],
+            "undeployed_reverts": overview["undeployed_reverts"],
+            "blocking_downstream": overview["blocking_downstream"],
+        }
+
+
+def cmd_deploy_fail(args: argparse.Namespace) -> Dict[str, Any]:
+    """Release a claimed deploy lease after failure without advancing deployed_sha."""
+    _, _, common_dir = resolve_repo_paths(args.repo)
+    with state_lock(common_dir):
+        ledger = load_ledger(common_dir)
+        lease = ledger.get("deploy_lease")
+        if not isinstance(lease, dict) or lease.get("lease_id") != args.lease_id:
+            raise OrchError(f"no matching deploy lease: {args.lease_id}")
+        err = {
+            "at": utc_now(),
+            "lease_id": args.lease_id,
+            "target": lease.get("target"),
+            "target_sha": lease.get("target_sha_short"),
+            "reason": _clean_text(args.reason or "deploy failed", MAX_STEP_DETAIL),
+        }
+        ledger["deploy_lease"] = None
+        ledger["last_deploy_error"] = err
+        save_ledger(common_dir, ledger)
+        return {"released": True, "lease_id": args.lease_id, "last_deploy_error": err}
+
+
+def cmd_ship_mark(args: argparse.Namespace) -> Dict[str, Any]:
+    """In ship mode, mark pm/staging commits up to --sha as pushed/shipped so cleanup and status stay accurate."""
+    cur_wt, _, common_dir = resolve_repo_paths(args.repo)
+    with state_lock(common_dir):
+        ledger = load_ledger(common_dir)
+        home_wt = home_worktree_from_ledger(ledger, cur_wt)
+        staging_branch = ledger["staging_branch"]
+        if not ref_exists(home_wt, f"{args.sha}^{{commit}}"):
+            raise OrchError(f"not a commit: {args.sha}")
+        sha = rev_parse(home_wt, f"{args.sha}^{{commit}}")
+        if not is_ancestor(home_wt, sha, staging_branch) or not is_ancestor(home_wt, ledger["base_sha"], sha):
+            raise OrchError(f"{sha[:12]} is not on {staging_branch}")
+        prev = ledger.get("handed_off_sha") or ledger["base_sha"]
+        covered = set(commits_between(home_wt, prev, sha))
+        now = utc_now()
+        shipped_tasks: List[str] = []
+        for task in ledger.get("tasks") or []:
+            if task.get("merge_commit_full") in covered:
+                task["landed_at"] = now
+                task["shipped_at"] = now
+                _clear_land_block(task)
+                shipped_tasks.append(str(task.get("id")))
+        ledger["handed_off_sha"] = sha
+        ledger["shipped_sha"] = sha
+        ledger["shipped_at"] = now
+        if args.remote_sha:
+            ledger["shipped_remote_sha"] = args.remote_sha
+        ledger["land_blocked"] = None
+        save_ledger(common_dir, ledger)
+        return {
+            "shipped": True,
+            "sha": sha[:12],
+            "full_sha": sha,
+            "remote_sha": args.remote_sha,
+            "shipped_tasks": shipped_tasks,
+            "unhanded_off_commits": len(unlanded_commits(ledger, home_wt)),
+        }
+
+
 def cmd_deploy_mark(args: argparse.Namespace) -> Dict[str, Any]:
     cur_wt, _, common_dir = resolve_repo_paths(args.repo)
     with state_lock(common_dir):
@@ -2372,16 +2709,17 @@ def cmd_deploy_mark(args: argparse.Namespace) -> Dict[str, Any]:
         home_wt = home_worktree_from_ledger(ledger, cur_wt)
         staging_branch = ledger["staging_branch"]
         if not ref_exists(home_wt, f"{args.sha}^{{commit}}"):
-            raise OrchError(f"not a commit: {args.sha}", hint="Pass the dispatch/staging commit that was deployed (see deploy-status).")
+            raise OrchError(f"not a commit: {args.sha}", hint="Pass the pm/staging commit that was deployed (see deploy-status).")
         sha = rev_parse(home_wt, f"{args.sha}^{{commit}}")
         if not is_ancestor(home_wt, sha, staging_branch) or not is_ancestor(home_wt, ledger["base_sha"], sha):
             raise OrchError(
                 f"{sha[:12]} is not on {staging_branch}",
-                hint="Only a commit between dispatch/base and the head of dispatch/staging can be marked deployed.",
+                hint="Only a commit between pm/base and the head of pm/staging can be marked deployed.",
             )
         target = _clean_text(args.target, MAX_AGENT_TITLE) if args.target is not None else None
         ledger["deployed_sha"] = sha
         ledger["deployed_at"] = utc_now()
+        ledger["deploy_lease"] = None
         if target is not None:
             ledger["deploy_target"] = target or None
         save_ledger(common_dir, ledger)
@@ -2505,11 +2843,6 @@ def cmd_agent_add(args: argparse.Namespace) -> Dict[str, Any]:
     with state_lock(common_dir):
         ledger = load_ledger(common_dir)
         task = get_task(ledger, args.task_id)
-        validate_configured_model(
-            model,
-            task.get("tier") or "standard",
-            override=bool(getattr(args, "override_model", False)),
-        )
         agents = ensure_agents(task)
         if any(a.get("id") == agent_id for a in agents):
             raise OrchError(
@@ -2752,23 +3085,23 @@ def ui_state_path_for(common_dir: pathlib.Path) -> pathlib.Path:
 
 
 def load_ui_module():
-    """Load the sibling dispatch_ui.py (live board server) without requiring it on sys.path."""
+    """Load the sibling pm_ui.py (live board server) without requiring it on sys.path."""
     import importlib.util
 
-    existing = sys.modules.get("dispatch_ui")
+    existing = sys.modules.get("pm_ui")
     if existing is not None:
         return existing
-    sys.modules.setdefault("dispatch_ctl", sys.modules[__name__])
-    path = pathlib.Path(__file__).resolve().parent / "dispatch_ui.py"
+    sys.modules.setdefault("pm_ctl", sys.modules[__name__])
+    path = pathlib.Path(__file__).resolve().parent / "pm_ui.py"
     if not path.is_file():
         raise OrchError(f"live board module not found: {path}")
-    spec = importlib.util.spec_from_file_location("dispatch_ui", str(path))
+    spec = importlib.util.spec_from_file_location("pm_ui", str(path))
     module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
-    sys.modules["dispatch_ui"] = module
+    sys.modules["pm_ui"] = module
     try:
         spec.loader.exec_module(module)  # type: ignore[union-attr]
     except Exception:
-        sys.modules.pop("dispatch_ui", None)
+        sys.modules.pop("pm_ui", None)
         raise
     return module
 
@@ -2841,16 +3174,20 @@ def format_human(cmd: str, payload: Dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dispatch_ctl.py",
-        description="Control-plane task ledger, write-set conflict check, staging worktree, and Merge Train CLI.",
+        prog="pm_ctl.py",
+        description="Control-plane task ledger, write-set conflict check, staging worktree, Merge Train, and Deploy Train CLI.",
     )
     parser.add_argument("--repo", help="Path inside target git repository (defaults to cwd).")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize dispatch baseline snapshot, staging branch, and staging worktree.")
+    p_init = sub.add_parser("init", help="Initialize project-manager baseline snapshot, staging branch, and staging worktree.")
     p_init.add_argument("--base-ref", default=DEFAULT_BASE_REF)
     p_init.add_argument("--staging-branch", default=DEFAULT_STAGING_BRANCH)
+    p_init.add_argument("--land-mode", choices=VALID_LAND_MODES, default=None, help="working-tree (default) or ship.")
+    p_init.add_argument("--main-thread-id", help="Main project-manager T3 threadId (for child callbacks).")
+    p_init.add_argument("--group-id", help="T3 sidebar thread group ID shared with spawned task threads.")
+    p_init.add_argument("--group-name", help="T3 sidebar thread group name.")
     p_init.add_argument("--reset", action="store_true", help="Re-capture baseline and reset staging branch.")
     p_init.add_argument("--force", action="store_true", help="Allow --reset even with un-handed-off staging commits.")
     p_init.set_defaults(func=cmd_init)
@@ -2867,13 +3204,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--id", help="Optional explicit task ID (defaults to T1, T2, ...).")
     p_add.add_argument("--title", required=True, help="Short imperative task summary.")
     p_add.add_argument("--profile", choices=VALID_PROFILES, default="worker")
+    p_add.add_argument("--carrier", choices=VALID_CARRIERS, default=None, help="thread_launch, thread_fork, delegate, or direct.")
     p_add.add_argument("--tier", choices=VALID_TIERS, default="standard")
     p_add.add_argument("--phase", choices=VALID_PHASES)
     p_add.add_argument("--model", help="Assigned model/provider label.")
-    p_add.add_argument("--override-model", action="store_true", help="Allow a model slug outside current t3-collab/config.json tier.")
     p_add.add_argument("--write-set", nargs="*", default=[])
     p_add.add_argument("--depends-on", nargs="*", default=[])
     p_add.add_argument("--child-thread")
+    p_add.add_argument("--thread-link", help=f"Child thread link ({THREAD_LINK_PREFIX}...).")
     p_add.add_argument("--task-handle")
     p_add.add_argument("--worktree")
     p_add.add_argument("--branch")
@@ -2886,10 +3224,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("task_id")
     p_upd.add_argument("--phase", choices=VALID_PHASES)
     p_upd.add_argument("--profile", choices=VALID_PROFILES)
+    p_upd.add_argument("--carrier", choices=VALID_CARRIERS)
     p_upd.add_argument("--tier", choices=VALID_TIERS)
     p_upd.add_argument("--model")
-    p_upd.add_argument("--override-model", action="store_true")
     p_upd.add_argument("--child-thread")
+    p_upd.add_argument("--thread-link")
     p_upd.add_argument("--task-handle")
     p_upd.add_argument("--worktree")
     p_upd.add_argument("--branch")
@@ -2906,20 +3245,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_delta.add_argument("--add-write-set", nargs="*", default=[])
     p_delta.set_defaults(func=cmd_task_delta)
 
-    p_sync = sub.add_parser("sync-worker", help="Align an isolated worker linked worktree to dispatch/staging (or --at ref).")
+    p_sync = sub.add_parser("sync-worker", help="Align an isolated worker linked worktree to pm/staging (or --at ref).")
     p_sync.add_argument("--task-id", help="Optional task ID to bind this worktree and base SHA.")
-    p_sync.add_argument("--at", help="Pin worker to an explicit ref/SHA instead of latest dispatch/staging.")
+    p_sync.add_argument("--at", help="Pin worker to an explicit ref/SHA instead of latest pm/staging.")
     p_sync.add_argument("--carry-from", help="Carry uncommitted changes from a prior worker worktree onto the synced base.")
     p_sync.add_argument("--carry-base-sha", help="Explicit base SHA for --carry-from (defaults to task's prior worker_base_sha).")
     p_sync.add_argument("--force", action="store_true", help="Discard uncommitted changes inside the worker worktree.")
     p_sync.set_defaults(func=cmd_sync_worker)
 
-    p_merge = sub.add_parser("merge", help="Merge a completed worker's changes into dispatch/staging as one commit.")
+    p_merge = sub.add_parser("merge", help="Merge a completed task's changes into pm/staging as one commit.")
     p_merge.add_argument("task_id")
     p_merge.add_argument("--from", dest="source", help="Worker worktree path or branch ref.")
     p_merge.add_argument("--base-sha", help="Explicit base commit SHA for the worker diff.")
     p_merge.add_argument("--message", help="Commit message for staging branch.")
     p_merge.add_argument("--check-write-set", action="store_true", help="Fail if changed files fall outside write_set.")
+    p_merge.add_argument(
+        "--allow-disjoint-expansion",
+        action="store_true",
+        help="With --check-write-set, auto-expand write_set for user-steered extra files if disjoint from all other active tasks.",
+    )
+    p_merge.add_argument("--cleanup-worktree", action="store_true", help="Safely remove the merged task worktree and temp branch after committing.")
     p_merge.add_argument("--dry-run", action="store_true", help="Verify clean apply without committing.")
     p_merge.add_argument("--allow-empty", action="store_true", help="Allow empty diff when merging from a git ref.")
     p_merge.add_argument(
@@ -2928,24 +3273,51 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="A worker merging its own task: only plain worker/impl tasks with no pending follow-ups; implies --check-write-set.",
     )
-    p_merge.add_argument("--auto-handoff", dest="auto_handoff", action="store_true", default=True, help="After merging, lay the change onto the home worktree (default).")
+    p_merge.add_argument("--auto-handoff", dest="auto_handoff", action="store_true", default=None, help="After merging, lay the change onto the home worktree (default in working-tree mode).")
     p_merge.add_argument("--no-auto-handoff", dest="auto_handoff", action="store_false", help="Merge only; leave the home worktree alone.")
     p_merge.set_defaults(func=cmd_merge)
 
-    p_rev = sub.add_parser("revert", help="Take a merged task back out of dispatch/staging (git revert) and out of the home worktree.")
+    p_cwt = sub.add_parser("cleanup-worktree", help="Safely remove a completed or cancelled task's isolated worktree and temporary branch.")
+    p_cwt.add_argument("task_id")
+    p_cwt.add_argument("--worktree", help="Optional explicit worktree path to remove (defaults to task's recorded worktree).")
+    p_cwt.add_argument("--force", action="store_true", help="Remove even if the worktree has unmerged changes or task is still active.")
+    p_cwt.set_defaults(func=cmd_cleanup_worktree)
+
+    p_rev = sub.add_parser("revert", help="Take a merged task back out of pm/staging (git revert) and out of the home worktree.")
     p_rev.add_argument("task_id")
     p_rev.add_argument("--reason", help="One line on why it was withdrawn.")
     p_rev.add_argument("--auto-handoff", dest="auto_handoff", action="store_true", default=True)
-    p_rev.add_argument("--no-auto-handoff", dest="auto_handoff", action="store_false", help="Revert on dispatch/staging only; leave the home worktree alone.")
+    p_rev.add_argument("--no-auto-handoff", dest="auto_handoff", action="store_false", help="Revert on pm/staging only; leave the home worktree alone.")
     p_rev.set_defaults(func=cmd_revert)
 
-    p_ds = sub.add_parser("deploy-status", help="What dispatch/staging holds beyond the last deployed commit, and whether a whole milestone is ready.")
+    p_ds = sub.add_parser("deploy-status", help="What pm/staging holds beyond the last deployed commit, active deploy lease, and milestone readiness.")
     p_ds.set_defaults(func=cmd_deploy_status)
 
-    p_dm = sub.add_parser("deploy-mark", help="Record that a dispatch/staging commit is now deployed.")
-    p_dm.add_argument("--sha", required=True, help="The deployed commit (SHA or ref on dispatch/staging).")
+    p_dc = sub.add_parser("deploy-claim", help="Claim an exclusive non-blocking deploy lease for the current pm/staging milestone.")
+    p_dc.add_argument("--target", help="Deployment target name (e.g. kb-maint).")
+    p_dc.add_argument("--holder", help="Who holds this deploy lease (defaults to main).")
+    p_dc.add_argument("--ttl", type=int, default=DEFAULT_DEPLOY_LEASE_TTL, help="Lease TTL in seconds (default 900).")
+    p_dc.set_defaults(func=cmd_deploy_claim)
+
+    p_df = sub.add_parser("deploy-finish", help="Finish a claimed deploy lease, advance deployed_sha, and report whether new merges need a follow-on deploy.")
+    p_df.add_argument("--lease-id", required=True)
+    p_df.add_argument("--sha", help="Optional explicit deployed commit SHA on pm/staging (defaults to lease target_sha).")
+    p_df.set_defaults(func=cmd_deploy_finish)
+
+    p_dfail = sub.add_parser("deploy-fail", help="Release a claimed deploy lease on failure without advancing deployed_sha.")
+    p_dfail.add_argument("--lease-id", required=True)
+    p_dfail.add_argument("--reason", help="Short failure reason.")
+    p_dfail.set_defaults(func=cmd_deploy_fail)
+
+    p_dm = sub.add_parser("deploy-mark", help="Record that a pm/staging commit is now deployed.")
+    p_dm.add_argument("--sha", required=True, help="The deployed commit (SHA or ref on pm/staging).")
     p_dm.add_argument("--target", help="Where it was deployed (e.g. kb-maint).")
     p_dm.set_defaults(func=cmd_deploy_mark)
+
+    p_sm = sub.add_parser("ship-mark", help="In ship mode, mark pm/staging commits up to --sha as pushed/shipped.")
+    p_sm.add_argument("--sha", required=True, help="The shipped commit (SHA or ref on pm/staging).")
+    p_sm.add_argument("--remote-sha", help="Optional pushed commit SHA on the remote branch.")
+    p_sm.set_defaults(func=cmd_ship_mark)
 
     p_ho = sub.add_parser("handoff", help="Deliver staging commits to the user for review (commits, working-tree, or patch).")
     p_ho.add_argument("--mode", choices=("commits", "working-tree", "patch"), default="commits")
@@ -2953,7 +3325,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--force", action="store_true")
     p_ho.set_defaults(func=cmd_handoff)
 
-    p_cl = sub.add_parser("cleanup", help="Remove staging worktree, ledger, and optionally dispatch branches.")
+    p_cl = sub.add_parser("cleanup", help="Remove staging worktree, ledger, and optionally pm branches.")
     p_cl.add_argument("--drop-branches", action="store_true")
     p_cl.add_argument("--force", action="store_true")
     p_cl.set_defaults(func=cmd_cleanup)
@@ -2972,7 +3344,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_aadd.add_argument("--agent-id", required=True, help="Stable ID unique within the task (e.g. impl-codex, verify-claude-r2).")
     p_aadd.add_argument("--role", required=True, choices=AGENT_ROLES)
     p_aadd.add_argument("--model", required=True, help="Model this agent runs on.")
-    p_aadd.add_argument("--override-model", action="store_true", help="Allow a model slug outside current t3-collab/config.json tier.")
     p_aadd.add_argument("--title", help="Short human title (defaults to model + role on the board).")
     p_aadd.add_argument("--brief", help="Summary of what this agent was asked to do.")
     p_aadd.add_argument("--thread-id", help="Child thread ID returned by delegate_task.")
