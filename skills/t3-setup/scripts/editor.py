@@ -198,10 +198,7 @@ class Editor:
                 raise ValueError("配置已变化或为软链接，未覆盖。请重新打开")
             if json.loads(self.path.with_name("catalog.json").read_bytes()) != self.cache:
                 raise ValueError("模型清单已刷新，请重新打开")
-            backup = self.path.with_name("config.json.bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-            atomic(backup, self.original)
             atomic(self.path, encode(data))
-            return backup
 
 
 def clip(text, width):
@@ -324,7 +321,7 @@ def screen(win, editor, review=False, start_key=None, workflow=False):
                 put(y, 3, "  " + label + "  ", highlight if item == choices[pick] else 0)
             footer = "↑↓ 选择    Enter 确定    Esc 取消"
         elif mode == "review":
-            put(2, 2, "确认改动   ·   保存前会备份原文件", accent)
+            put(2, 2, "确认改动", accent)
             review_lines = editor.review()
             count = (h-7)//3
             pick = min(pick, max(0, len(review_lines)-count))
@@ -406,7 +403,10 @@ def screen(win, editor, review=False, start_key=None, workflow=False):
                     message = str(exc)
         elif mode in ("review", "discard"):
             if ch == ord("y"):
-                return editor.save() if mode == "review" else None
+                if mode == "discard":
+                    return False
+                editor.save()
+                return True
             if mode == "review":
                 pick = max(0, min(len(review_lines)-count, pick+delta))
         else:
@@ -486,7 +486,8 @@ def main():
         print(panel.replace("__CATALOG__", json.dumps(data, ensure_ascii=False).replace("<", r"\u003c")))
         return
     if args.apply:
-        print("已保存，备份", editor.save())
+        editor.save()
+        print("已保存")
         return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error("请在交互终端运行，或用 t3-config --list 只读查看")
@@ -495,8 +496,8 @@ def main():
     os.environ.setdefault("ESCDELAY", "50")
     if hasattr(curses, "set_escdelay"):
         curses.set_escdelay(40)
-    backup = curses.wrapper(screen, editor, bool(editor.changed()), start_key, args.workflow)
-    print("已保存。备份 " + str(backup) if backup else "未写入配置")
+    saved = curses.wrapper(screen, editor, bool(editor.changed()), start_key, args.workflow)
+    print("已保存" if saved else "未写入配置")
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ disable-model-invocation: true
 首次安装将 `~/.local/bin/t3-config` 链接到安装目录下的 `scripts/editor.py`（已有其他同名命令时保留它）。后续无需对话。终端直接读取本机的 `~/.config/t3-collab/catalog.json`，它只缓存 T3 模型目录，不保存偏好。上新后用本技能刷新，优先在新会话中获取最新清单。
 
 - `t3-config` 浏览所有档位，`t3-config codex` 定位到 Codex Standard，`t3-config claude.mid` 直达某一档，`t3-config --list` 只读查看当前配置与默认分工。
-- ↑↓ 选择，Enter 选模型再选强度，E 只调强度，U 还原当前档位，Esc 返回，Q 退出。S 预览所有改动，Y 确认后才写入并备份。
+- ↑↓ 选择，Enter 选模型再选强度，E 只调强度，U 还原当前档位，Esc 返回，Q 退出。S 预览所有改动，Y 确认后才写入。
 - `t3-config workflow` 直接进入工作流，W 在档位和工作流之间切换。单人任务回车选一档，会诊和复核用空格增减成员，再回车确认。至少保留一位成员。`t3-config workflow --list` 可只读查看分工。
 - 工作流引用共享档位，改变档位会影响所有引用它的环节。模型与分工共用一份草稿，预览确认后一起保存，不动未改的映射。型号切换遇到额外原生参数时先核对兼容性。
 
@@ -57,7 +57,7 @@ disable-model-invocation: true
 
 ## 5. 写入与预览
 
-用本次能力清单核对所有选中的 provider、模型和参数，确认仍可派发。把候选文件写在同目录私有临时文件，用 `python3 <本技能>/scripts/resolve.py --config <候选文件>` 预览工作流，核对哪些环节会用 heavy。获得授权后先备份，再原子替换。只报告路径、有效分工和例外。预览不调用模型，也不证明账号可用。
+用本次能力清单核对所有选中的 provider、模型和参数，确认仍可派发。把候选文件写在同目录私有临时文件，用 `python3 <本技能>/scripts/resolve.py --config <候选文件>` 预览工作流，核对哪些环节会用 heavy。获得授权后原子替换配置文件。只报告路径、有效分工和例外。预览不调用模型，也不证明账号可用。
 
 各技能均可使用同一个只读解析器。无参数看默认工作流，传 `implement.code`、`verify`、`patrol.judgment` 等看对应人员，传 `codex.mid` 看单个候选。`--tier` 仅用于本次明确覆盖。将返回的 `target` 原样交给 T3。
 
