@@ -1,7 +1,7 @@
 ---
 name: t3-council
 description: 在 T3 Code 中调度异构模型进行只读方案议事、比选互审或现网/疑难问题联合会诊（首轮并行独立发散，有实质分歧时条件触发第 2 轮匿名交叉质证）。用户显式调用 `$t3-council` 时使用。
-argument-hint: "[heavy] [all] [debate|fast] [要发散、设计、评审或联合排查的问题]"
+argument-hint: "[light|mid|standard|heavy] [all] [debate|fast] [要发散、设计、评审或联合排查的问题]"
 disable-model-invocation: true
 ---
 
@@ -26,7 +26,7 @@ disable-model-invocation: true
 
 ## 2. 解析参会模型、档位与轮次模式
 
-- **档位**：默认使用 `standard`；参数包含 `heavy`（或「重档」「升档」）时本次全员改用 `heavy`。若 `workflow.council` 条目写成 `"<alias>.<tier>"`（如 `"codex.heavy"`），默认按其指定档位解析 `models.<alias>.<tier>`（传 `heavy` 时仍统一用 `heavy`）。
+- 用 `python3 <同级 t3-setup>/scripts/resolve.py council` 解析对应工作流。支持 `light / mid / standard / heavy`。只在用户明确覆盖档位时传 `--tier`，否则保留条目档位，裸别名取 standard。PM 已为本任务选定的目标优先于默认偏好，不向其他环节传递升档。
 - **轮次模式**：默认按第 5 节分歧门控决定是否进入第 2 轮；参数包含 `debate`（或「深辩」「互审」）时强制进入第 2 轮；参数包含 `fast`（或「单轮」「快评」）时强制 1 轮收口。
 - **模型选择**：
   - 默认取 `workflow.council`；

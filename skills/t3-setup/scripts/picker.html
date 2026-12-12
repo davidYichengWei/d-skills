@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T3 模型档位</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,#20232b);font:14px/1.45 var(--font-sans,system-ui)}
+header,footer,nav{display:flex;align-items:center;gap:6px}
+header,footer{justify-content:space-between}
+nav{background:var(--secondary,#f1f2f4);padding:3px;border-radius:10px}
+button,select,textarea{color:inherit;font:inherit;border:1px solid var(--border,#d9dce2);background:var(--card,#fff);border-radius:8px;padding:7px;min-width:0}
+button,select{cursor:pointer}
+button{font-size:13px;font-weight:550;padding:7px 12px;white-space:nowrap}
+button:disabled{opacity:.45;cursor:default}
+button:hover:enabled,select:hover:enabled{border-color:var(--ring,#687587)}
+nav button{border-color:transparent;background:transparent;transition:background .14s}
+nav [aria-pressed=true]{background:var(--card,#fff);box-shadow:0 1px 3px #0001}
+small,.head,#info{font-size:12px;color:var(--muted-foreground,#657080)}
+.line{display:grid;grid-template-columns:1fr 2.65fr 1.45fr 1.78fr;gap:10px;align-items:center;min-height:58px;border-bottom:1px solid var(--border,#e1e4ea)}
+.head{min-height:36px;margin-top:9px}
+.tier{font-weight:550}
+.changed .tier:before{content:"● ";color:var(--info,#2663d0);font-size:10px}
+.changed select{border-color:var(--info,#2663d0)}
+#copy{background:var(--primary,#245cd3);color:var(--primary-foreground,#fff);border-color:transparent}
+footer{margin:14px 0 8px}
+#info{flex:1}
+textarea{width:100%;font:12px/1.6 var(--font-mono,monospace);resize:vertical;background:var(--code-background,#f6f7fa)}
+@media(max-width:550px){header,footer{flex-wrap:wrap}.head{display:none}.line{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);padding:10px 0;gap:6px}.line small{grid-row:1;grid-column:2}.line select{grid-row:2}#info{flex-basis:100%}nav{gap:0}button{padding:7px 10px}}
+[hidden]{display:none!important}
+#info button{padding:0;border:0;background:transparent;color:var(--info,#265eb8);text-decoration:underline;text-underline-offset:3px}
+nav button{position:relative}
+nav button.dirty:after{content:'';position:absolute;right:3px;top:5px;width:6px;height:6px;border-radius:50%;background:var(--info,#2663d0)}
+#flowhead{font-size:13px;color:var(--muted-foreground,#657080);padding:12px 0 6px}
+.flow{display:grid;grid-template-columns:96px minmax(0,1fr) 33px;align-items:start;gap:8px;padding:6px 0;border-bottom:1px solid var(--border,#e1e4ea)}
+.flow .tier{padding:7px 0;position:relative}
+.flow.changed .tier:before{position:absolute;right:8px;top:10px}
+.members{display:grid;gap:6px}
+.member{display:grid;grid-template-columns: minmax(150px,40%) minmax(0,1fr) 32px;align-items:center;gap:10px}
+.member span{overflow-wrap:anywhere;font-size:13px}
+.flow button{padding:6px 0;line-height:19px;font-size:16px}
+.flow select{width:100%}
+@media(max-width:590px){.flow{grid-template-columns:68px minmax(0,1fr) 30px;gap:5px}.member{grid-template-columns:minmax(0,1fr) 30px;gap:4px}.member span{grid-row:2;grid-column:1 / -1;font-size:12px}.members{gap:10px}.flow.changed .tier:before{right:auto;top:0}nav button{padding:7px 8px}header{flex-wrap:wrap}}
+</style>
+<header><nav aria-label="工作流和提供方"></nav><small id="stamp"></small></header>
+<div class="line head"><span>档位</span><span>模型</span><span>Effort</span><span>默认用于</span></div>
+<div id="flowhead" hidden>工作流跟随档位设置。会诊与复核可用 ＋ 或 − 增减成员。</div>
+<main></main>
+<footer><span id="info" role="status"></span><button id="reset">全部还原</button><button id="copy">复制命令</button></footer>
+<textarea readonly rows="3" aria-label="在开发机终端执行的预览命令"></textarea>
+<script>
+const payload=__CATALOG__;
+const {rows,providers,date,base,flows,initial,showFlows}=payload;
+const $=s=>document.querySelector(s), draft={}, changed=new Set();
+const make=(tag,text)=>{const el=document.createElement(tag);el.textContent=text;return el};
+const groups=[...new Set(Object.values(rows).map(r=>r.name))];
+const section='工作流', routes={};
+groups.unshift(section);
+let active=showFlows?section:groups[1];
+function valid(k){
+  if(!rows[k])return false;
+  const [model,v]=draft[k];
+  return providers[rows[k].provider]?.[model]?.values.includes(v);
+}
+const labelOf=k=>rows[k].name+' · '+rows[k].tier[0].toUpperCase()+rows[k].tier.slice(1);
+const pretty=s=>s.replace(/^gpt-([\d.]+)-(.+)$/,(_,v,n)=>'GPT-'+v+' '+n[0].toUpperCase()+n.slice(1));
+const differs=role=>JSON.stringify(routes[role])!==JSON.stringify(flows[role].original);
+function rolesOf(k){
+  const labels=Object.entries(flows).filter(([r])=>routes[r].includes(k)).map(([,f])=>f.name);
+  return labels.concat(rows[k].roles.filter(n=>!Object.values(flows).some(f=>f.name===n)));
+}
+$('#stamp').textContent='T3 清单 · '+date;
+for(const group of groups){
+  const btn=make('button',group);
+  btn.onclick=()=>{active=group;render()};
+  $('nav').append(btn);
+}
+function update(){
+  changed.clear();
+  for(const [key,r] of Object.entries(rows)){
+    if(draft[key].some((v,i)=>v!==r.current[i]))changed.add(key);
+  }
+  let ready=true, invalid=null;
+  const args=[...changed].map(k=>{
+    const [model,v]=draft[k];
+    if(!valid(k)){ready=false;invalid??=k}
+    const arg=k+'='+model+'@'+v;
+    return arg;
+  });
+  for(const [r,f] of Object.entries(flows)){
+    if(!differs(r))continue;
+    changed.add('workflow.'+r);
+    const values=routes[r];
+    if(!values.length||!values.every(valid)||new Set(values).size!==values.length){ready=false;invalid??=values.find(k=>rows[k]&&!valid(k))}
+    args.push('workflow.'+r+'='+values.join(','));
+  }
+  if(args.some(arg=>!/^[a-zA-Z0-9_./@=,:+-]+$/.test(arg)))ready=false;
+  for(const el of document.querySelectorAll('main [data-key]'))el.classList.toggle('changed',changed.has(el.dataset.key));
+  for(const btn of $('nav').children){
+    const n=[...changed].filter(k=>(rows[k]?.name||section)===btn.textContent).length;
+    btn.setAttribute('aria-pressed',String(btn.textContent===active));
+    btn.title=n+' 项修改';
+    btn.classList.toggle('dirty',n>0);
+  }
+  $('#info').textContent=!ready?'请核对工作流与档位':changed.size?'已改 '+changed.size+' 项，复制给助手应用，或粘贴到终端按 Y 保存':'试选不会写入配置。也可在终端直接编辑。';
+  if(invalid){
+    const link=make('button',labelOf(invalid)+' · '+(draft[invalid][1]?'请检查模型和强度':'请选择强度')+' ↗');
+    link.onclick=()=>{
+      active=rows[invalid].name;render();
+      const el=[...document.querySelectorAll('main [data-key]')].find(el=>el.dataset.key===invalid);
+      const fields=el.querySelectorAll('select');
+      fields[fields[1].disabled?0:1].focus();
+    };
+    $('#info').replaceChildren(link);
+  }
+  $('textarea').value=ready?(args.length?'t3-config --base '+base+' '+args.join(' '):'t3-config'):'';
+  $('#copy').disabled=!ready;
+  $('#reset').disabled=!changed.size;
+}
+function renderFlows(){
+  for(const role of ['implement.code','implement.prompt','implement.ui','council','verify','patrol.mechanical','patrol.judgment','patrol.deep']){
+    const f=flows[role], picks=routes[role];
+    const row=make('div','');row.className='flow';row.dataset.key='workflow.'+role;
+    const title=make('span',f.name);title.className='tier';
+    const group=make('div','');group.className='members';
+    function slot(key,index){
+      const member=make('div','');member.className='member';
+      const sel=document.createElement('select');
+      const name=f.name+(f.multi?' '+(index+1):'');
+      sel.setAttribute('aria-label',name+' 档位');
+      if(!rows[key])sel.add(new Option(key?'自定义':'选择档位',key||''));
+      for(const k of Object.keys(rows)){
+        if(k!==key&&(!valid(k)||picks.includes(k)))continue;
+        const opt=new Option(labelOf(k),k);
+        opt.title=draft[k].join(' · ');
+        sel.add(opt);
+      }
+      sel.value=key||'';
+      const summary=make('span','');
+      if(rows[key]){
+        const [id,v]=draft[key];
+        const item=providers[rows[key].provider]?.[id];
+        summary.textContent=pretty(item?.label||id)+' · '+(v||'待选强度');
+        if(!valid(key))summary.textContent+='（不可用）';
+        summary.title=id;
+      }else summary.textContent=key||'尚未指定';
+      member.append(sel,summary);
+      sel.onchange=()=>{
+        if(sel.value)picks[index]=sel.value;
+        else if(f.original[index])picks[index]=f.original[index];
+        render();
+        const target=[...document.querySelectorAll('.member select')].find(o=>o.getAttribute('aria-label')===name+' 档位');
+        target?.focus({preventScroll:true});
+      };
+      if(f.multi){
+        const remove=make('button','−');
+        remove.setAttribute('aria-label','移除'+name);
+        remove.disabled=picks.length===1;
+        remove.onclick=()=>{picks.splice(index,1);render()};
+        member.append(remove);
+      }
+      group.append(member);
+    }
+    if(!picks.length&&!f.multi)slot('',0);
+    picks.forEach(slot);
+    row.append(title,group);
+    if(f.multi){
+      const add=make('button','＋');
+      add.setAttribute('aria-label','添加'+f.name+'成员');
+      const available=Object.keys(rows).filter(k=>valid(k)&&!picks.includes(k));
+      add.disabled=!available.length;
+      add.onclick=()=>{
+        const unused=available.filter(k=>!picks.some(t=>rows[t]?.provider===rows[k].provider));
+        const candidates=unused.length?unused:available;
+        picks.push(candidates.find(k=>rows[k].tier==='standard')||candidates[0]);
+        render();
+        document.querySelector('[data-key="workflow.'+role+'"] .member:last-child select').focus({preventScroll:true});
+      };
+      row.append(add);
+    }
+    $('main').append(row);
+  }
+}
+function render(){
+  $('main').replaceChildren();
+  const flow=active===section;
+  $('.head').hidden=flow;
+  $('#flowhead').hidden=!flow;
+  if(flow){renderFlows();update();return}
+  for(const [key,r] of Object.entries(rows)){
+    if(r.name!==active)continue;
+    const list=providers[r.provider]||{}, pair=draft[key], line=make('div','');
+    line.className='line';line.dataset.key=key;
+    const m=document.createElement('select'), e=document.createElement('select');
+    m.setAttribute('aria-label',key+' 模型');e.setAttribute('aria-label',key+' Effort');
+    if(!list[pair[0]])m.add(new Option(pair[0]?'已下线 · '+pair[0]:'选择模型',pair[0]));
+    for(const [id,o] of Object.entries(list))m.add(new Option(pretty(o.label),id));
+    m.value=pair[0];
+    function options(){
+      e.replaceChildren();
+      const values=list[pair[0]]?.values||[];
+      if(!values.includes(pair[1]))e.add(new Option(pair[1]?'不可用 · '+pair[1]:'选择强度',pair[1]));
+      for(const v of values)e.add(new Option(v,v));
+      e.value=pair[1];e.disabled=!values.length;
+      m.title=pair[0];
+    }
+    m.onchange=()=>{pair[0]=m.value;if(!list[m.value]?.values.includes(pair[1]))pair[1]='';options();update()};
+    e.onchange=()=>{pair[1]=e.value;update()};
+    options();
+    line.append(make('span',r.tier[0].toUpperCase()+r.tier.slice(1)),m,e,make('small',rolesOf(key).join('、')||'按需指定'));
+    line.firstChild.className='tier';
+    $('main').append(line);
+  }
+  update();
+}
+$('#copy').onclick=async()=>{
+  const box=$('textarea');box.focus();box.select();
+  try{await navigator.clipboard.writeText(box.value);$('#info').textContent='已复制，可发给助手或粘贴到开发机终端'}
+  catch{$('#info').textContent='已选中命令，请按 ⌘C 或 Ctrl+C 复制'}
+};
+function loadDraft(reset){
+  for(const [k,r] of Object.entries(rows))draft[k]=[...(reset?r.current:initial[k])];
+  for(const [r,f] of Object.entries(flows))routes[r]=[...(reset?f.original:f.selected)];
+  render();
+}
+$('#reset').onclick=()=>loadDraft(true);
+loadDraft(false);
+</script>
+</html>

@@ -1,7 +1,7 @@
 ---
 name: t3-impl
 description: 在 T3 Code 中将已确认的方案与改动边界按产物类型（代码 / agent prompt）委派给配置的实现模型落地并自测（混合任务契约可锁且写集不相交时并行），再由主控亲自审阅 diff、补齐并确认测试通过以完成实现验收。用户显式调用 `$t3-impl` 时使用。
-argument-hint: "[heavy] [可选模型覆盖] [要实现的目标或补充约束]"
+argument-hint: "[light|mid|standard|heavy] [可选模型覆盖] [要实现的目标或补充约束]"
 disable-model-invocation: true
 ---
 
@@ -9,9 +9,9 @@ disable-model-invocation: true
 
 把方案细节和边界讲清楚后，按产物类型（代码 vs agent prompt）交给对应实现模型落地并完成自测，再由主控亲自完成代码验收、测试闭环与后续推进。
 
-**控制面叠加规则**：若当前会话已处于 `project-manager` 主控模式，本次调用作为单任务 `profile: impl` 执行，主会话不亲自改主工作区或就地跑重测试，而是按 `project-manager` 第 2 节以 `t3_thread_launch`（自带独立 worktree）按 `workflow.implement` 分派给对应实现模型，完成后回传主会话经 `pm/staging` Merge Train 合入并清理 worktree。
+**PM 模式**。按 `project-manager` 第 2 节交给独立工作树中的负责人。负责人自行规划、实现、自测，PM 统一验收与合入。不要对同一工作再次派实现者。
 
-**工程品味底座**：若当前会话尚未加载 `t-mode`，先读取同级 `../t-mode/references/principles.md`（未安装 `t-mode` 则跳过），将其中 10 条工程原则用于主控拆解方案、同厂商直写、审阅 diff 与验测闭环；不改变本文件的产物分流、工作区边界与控制面规则（子模型通过 `worker.md` 同步挂载同一份原则）。
+**工程品味底座**：若当前会话尚未加载 `t-mode`，先读取同级 `../t-mode/references/principles.md`（未安装 `t-mode` 则跳过），将其中 10 条工程原则用于主控拆解方案、目标一致时直接实现、审阅 diff 与验测闭环；不改变本文件的产物分流、工作区边界与控制面规则（子模型通过 `worker.md` 同步挂载同一份原则）。
 
 ## 1. 环境与配置前置检查
 
@@ -21,7 +21,7 @@ disable-model-invocation: true
 
 ## 2. 解析执行模型与档位
 
-- **档位**：默认使用 `standard`；参数包含 `heavy`（或「重档」「升档」）时使用 `heavy`。
+- 用 `python3 <同级 t3-setup>/scripts/resolve.py implement.code` 解析对应工作流（按产物替换为 `implement.prompt` 或 `implement.ui`）。支持 `light / mid / standard / heavy`。只在用户明确覆盖档位时传 `--tier`，否则保留条目档位，裸别名取 standard。PM 已为本任务选定的目标优先于默认偏好，不向其他环节传递升档。
 - **产物类型判定（`code` vs `prompt` vs `ui`）**：
   - **`ui` 类**：给人看的 Web 界面设计与前端代码（HTML / CSS / JS 与交互 Demo）→ 遵循 `uiux-taste` 读取 `workflow.implement.ui`（支持 `"<alias>.<tier>"` 如 `"claude.heavy"` / `"claude.standard"`、裸别名或 `{"provider", "model", "options"}`；缺省回退 `claude.standard`），与 `project-manager` 保持单一口径；
   - **`prompt` 类**：直接给 agent/LLM 消费的指令文本——如 `SKILL.md`、`AGENTS.md`/`CLAUDE.md`、`rules/*.mdc`、`agents/*.md`、专门的 system prompt / subagent brief / review 模板文件，或以撰写/重写 prompt 文案为主的改动；
@@ -30,15 +30,15 @@ disable-model-invocation: true
   - 若用户显式点名某个已配别名，本次全按点名执行，不自动分流；
   - 否则按产物类型选模型（`code` → `implement.code`，`prompt` → `implement.prompt`，`ui` → `implement.ui` 缺省 `claude.standard`）：
     - **单一类型任务** → 直接派对应模型；
-    - **混合任务（代码 + prompt / 后端 + 前端）** → 先锁定双方之间的**单一接口契约文件**（落盘成一份共同引用的路径，不在多份 brief 里各自手写副本导致漂移），划死互不重叠的文件写入边界：
+    - **混合任务**。同一功能共享大量接口细节或需要反复联调时，由一位负责人完成。能独立验收才拆开，先确定共享契约和不重叠的写集。
       - **后端 API/投影 + 消费它的前端（默认串行：先后端、再前端）**：先让后端落地并通过单测与真实数据投影核验，再把真实后端交给前端实现与浏览器回归，**禁止前端在并行期间用静态假字典长期覆写真实后端字段**；
-      - **接口稳定且验证不互相依赖的混合任务（如 `code` + `prompt`）**：**并行推进**——将至少一方派到 `isolation: "worktree"`（非 `project-manager` 模式下若某一方与 `self_vendor` 同厂商，主控可在当前工作区直接推进该方，同时异步把另一方派往 `isolation: "worktree"` 并行；`project-manager` 模式下双方均走独立 worktree 线程并经 Merge Train 合入）。
-- **同厂商处理（每步独立适用）**：若该步目标模型与 `self_vendor` 相同且非 `project-manager` 模式、用户也未显式要求另起子 agent 或 `worktree` 隔离，主控直接在当前工作区推进该步实现与验证（不停下来请示），回复时一句带过即可；仅当用户明确要求另起 delegate 或隔离工作区时才派发。
+      - **接口稳定且验证不互相依赖的混合任务（如 `code` + `prompt`）**：**并行推进**——将至少一方派到 `isolation: "worktree"`（非 `project-manager` 模式下若某一方与当前会话的 provider、模型、options 都一致，主控可在当前工作区直接推进该方，同时异步把另一方派往 `isolation: "worktree"` 并行；`project-manager` 模式下双方均走独立 worktree 线程并经 Merge Train 合入）。
+- 只有 provider、模型和 options 均与目标一致，且未要求隔离或另派、当前会话也非 PM 主控时，才直接实现。目标不同要按配置派发，不能仅凭厂商相同就用主会话代做。
 
 ## 3. 准备交接上下文与基线
 
 派发前，主控完成三件事：
-1. 明确写出要落地的**目标与已定方案细节**，同时列出**明确不做**的范围；给出精确的**允许修改文件路径/模块边界**、关键代码锚点及必跑构建/测试入口。混合任务时，先锁定代码与 prompt 之间的**接口契约**（占位符变量名、输出 schema、文件路径与加载方式），并确保两步的允许写入边界互不重叠。
+1. 明确写出要落地的**目标与已定方案细节**，同时列出**明确不做**的范围；给出精确的**允许修改文件路径/模块边界**、关键代码锚点及必跑构建/测试入口。拆开并行时，先锁定代码与 prompt 之间的**接口契约**（占位符变量名、输出 schema、文件路径与加载方式），并确保两步的允许写入边界互不重叠。
 2. 记录当前工作区基线：`git status --short` 与 `git diff --stat`（如有已有改动）。
 3. 外部平台资料默认由子 agent 按需读取；仅当明确知道目标模型缺对应平台 MCP 权限或导出代价极高时，才代取为原始文本路径。
 

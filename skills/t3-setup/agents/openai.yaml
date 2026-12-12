@@ -1,6 +1,6 @@
 interface:
   display_name: "t3-setup"
-  short_description: "配置 T3 Code 跨模型协作的共享模型档位与默认工作流映射。"
+  short_description: "打开模型选择器，调整共享模型档位、思考强度与默认分工。"
 
 policy:
   allow_implicit_invocation: false

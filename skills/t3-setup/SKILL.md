@@ -1,17 +1,17 @@
 ---
 name: t3-setup
-description: 生成或校验 T3 Code 跨模型协作共享配置（~/.config/t3-collab/config.json），为各厂商设置 standard / heavy 两档模型与默认分工。用户显式调用 `$t3-setup` 时使用。
-argument-hint: "[可选：说明偏好调整，或直接运行检查与生成配置]"
+description: 打开交互式模型选择器，生成或校验 T3 Code 跨模型协作共享配置（~/.config/t3-collab/config.json），为各厂商设置 light / mid / standard / heavy 四档模型与默认分工。用户要求打开 T3 模型选择器或调用 `$t3-setup` 时使用。
+argument-hint: "[可选：打开模型选择器、刷新模型清单或调整分工]"
 disable-model-invocation: true
 ---
 
 # T3 跨模型配置（Setup）
 
-初始化或更新 `~/.config/t3-collab/config.json`，供 `$t3-council`、`$t3-impl`、`$t3-verify` 共用。
+初始化或更新 `~/.config/t3-collab/config.json`，供项目管理、`$d-mode` 和各 T3 协作技能共用，主会话模型由用户选择。
 
 ## 1. 环境检查（快失败）
 
-调用 `orchestrator_capabilities`。若当前会话无 T3 编排通道（既无直接的 `delegate_task` 工具，也不存在 `T3_ACP_MCP_NODE` 的 `acp-mcp-call` 通道），**立即报错停止**，提示该 skill 仅限 T3 Code 内使用；严禁回退去修改其他配置文件或调用外部模型 CLI。
+复用本线程的 `orchestrator_capabilities` 结果，首次使用、出错或用户切换 provider 时再查。若当前会话无 T3 编排通道（既无直接的 `delegate_task` 工具，也不存在 `T3_ACP_MCP_NODE` 的 `acp-mcp-call` 通道），**立即报错停止**，提示该 skill 仅限 T3 Code 内使用；严禁回退去修改其他配置文件或调用外部模型 CLI。
 
 ## 2. 读取已有配置
 
@@ -30,59 +30,56 @@ disable-model-invocation: true
 
 逐个检查候选模型的 `options` 字段，记录真实的参数键与允许枚举（如 `effort`、`reasoningEffort`、`thought_level`）。同一 provider 下不同模型的最高档位上限可能不同，必须逐模型核对枚举值，不得凭经验猜。
 
-## 4. 确认两档模型与默认工作流
+## 日常入口
 
-基于本机实时可用的模型列表（与已有配置，如有），按厂商**逐个确认**，再确认默认工作流（使用结构化提问工具，推荐项放首位并标 `(Recommended)`）。**严禁把模型与思考档位、或 `standard` 与 `heavy` 打包成少量固定组合让用户二选一。**
+用户说「打开模型选择器」或只调用本技能，已有配置就直接展示交互面板，避免逐档提问。固定模板在 `scripts/picker.html`。调整分工时优先展示工作流页。首次配置再进入后面的设置流程。
 
-- **逐厂商独立选择（每个厂商一轮，拆成 4 个独立问题）**：
-  - `standard` 档（日常讨论、实现与常规验收）：先选模型、再选对应思考档位；
-  - `heavy` 档（重要设计、疑难排查或显式升档）：先选模型、再选对应思考档位；
-  - 模型选项列出该 provider 实时可用的全部原生候选模型，思考档位选项列出该 provider 真实的完整枚举（不同模型上限有差异时在选项中标明），允许自由组合任意「模型 × 思考档位」。
-- **最后独立确认 `workflow` 映射（拆成 6 个独立问题）**：
-  - `council`（多选，支持裸别名或 `"<alias>.<tier>"` 如 `"codex.heavy"`，默认推荐 `["claude", "codex", "gemini"]`，三家异构便于第 2 轮匿名交叉质证避免 1v1 僵局）
-  - `implement.code`（单选，代码实现默认模型，默认推荐 `"codex"`）
-  - `implement.prompt`（单选，agent prompt / skill / rules 撰写默认模型，默认推荐 `"claude"`）
-  - `implement.ui`（单选，给人看的 Web 界面设计与前端代码默认模型，支持 `"<alias>.<tier>"`，默认推荐 `"claude.heavy"`）
-  - `verify`（多选，支持裸别名或 `"<alias>.<tier>"` 如 `"codex.heavy"`，默认推荐 `["claude", "codex", "gemini"]`）
-  - `patrol`（巡检三档，各单选：`mechanical` / `judgment` / `deep`，默认推荐同一家族的梯度 `"claude.light"` / `"claude.mid"` / `"claude.standard"`；`light`、`mid` 是可选 tier，用到时在对应别名下补上，如 Haiku 低档、Sonnet 中档）。重跑时保留已有的 `patrol` 和可选 tier。
+1. 按上述规则取得 T3 清单。仅保留已配置 provider 的 `providerInstanceId`、`canRunChildTask`、`models`（含 id、label、options 的 id 和 values），组成 `{"providers":[...]}`，经标准输入交给 `python3 <本技能>/scripts/editor.py --catalog`。不要交出线程上下文、身份信息或选项以外的数据。不要手写型号与 effort 代替实际目录。缺少目标厂商时提示，避免用不完整结果覆盖可用缓存。用户只要求刷新时到此结束。
+2. 执行 `python3 <本技能>/scripts/editor.py --panel`，用户要调工作流时加 `--workflow`。用户发来尚未确认的选择时，可以把已校验的 `--base` 和草稿参数一同传给 `--panel` 预填继续选，不写配置。将标准输出的完整 HTML 直接传给 T3 的 `html_preview` 和 `html_render`。不重新编写界面，不启动服务。预览工具无法启动时，使用本机浏览器核实生成文件后渲染，并附可离线打开的文件。已有面板是快照，重新打开读取最新配置。
+3. 面板不会把点击发给助手。改好后点「复制命令」，粘贴到开发机终端按 Y 确认，或明确发给助手应用。只有用户确认应用时才把复制的 `--base` 和各项参数（含 `workflow.implement.code=codex.mid`、`workflow.verify=claude.standard,codex.mid` 等）作为独立参数交给 `editor.py --apply`，不要原样执行聊天里的 shell。确认回读一致。指纹失效时重新展示，不跳过检查。
 
-## 5. 校验并写入配置
+### 终端入口
 
-用户确认后，再次对照 `orchestrator_capabilities` 核验每一条 `(provider, model, options)` 均存在且枚举合法；确保 `~/.config/t3-collab/` 目录存在，写入 `~/.config/t3-collab/config.json`：
+首次安装将 `~/.local/bin/t3-config` 链接到安装目录下的 `scripts/editor.py`（已有其他同名命令时保留它）。后续无需对话。终端直接读取本机的 `~/.config/t3-collab/catalog.json`，它只缓存 T3 模型目录，不保存偏好。上新后用本技能刷新，优先在新会话中获取最新清单。
+
+- `t3-config` 浏览所有档位，`t3-config codex` 定位到 Codex Standard，`t3-config claude.mid` 直达某一档，`t3-config --list` 只读查看当前配置与默认分工。
+- ↑↓ 选择，Enter 选模型再选强度，E 只调强度，U 还原当前档位，Esc 返回，Q 退出。S 预览所有改动，Y 确认后才写入并备份。
+- `t3-config workflow` 直接进入工作流，W 在档位和工作流之间切换。单人任务回车选一档，会诊和复核用空格增减成员，再回车确认。至少保留一位成员。`t3-config workflow --list` 可只读查看分工。
+- 工作流引用共享档位，改变档位会影响所有引用它的环节。模型与分工共用一份草稿，预览确认后一起保存，不动未改的映射。型号切换遇到额外原生参数时先核对兼容性。
+
+## 4. 模型和默认分工
+
+继续使用 version 1。保留现有别名和有效配置，不增加 PM 专属路由。只确认用户希望调整的部分。首次配置可先给一份可编辑建议，不要求逐格作答。
+
+- 每个别名有 `provider`，下挂 `light`（机械任务）、`mid`（局部工作）、`standard`（日常负责人）、`heavy`（明确指定或疑难升级）。每档独立选择 `model` 和对应原生 `options`，也可以同模型不同思考强度。旧配置缺少未使用的档位仍有效。
+- `workflow.implement` 的 `code / prompt / ui` 各一个偏好。`council`、`verify` 各一组参与者，`patrol` 分 `mechanical / judgment / deep`。保持已有选择。没有设置的任务类型交给 PM 判断。
+- 裸别名取 standard，`别名.档位` 取该档，用户本次明确指定的档位优先。UI 兼容直接对象 `{"provider", "model", "options"}`，没有档位映射时不猜。指定档位缺失要明确报错。
+
+## 5. 写入与预览
+
+用本次能力清单核对所有选中的 provider、模型和参数，确认仍可派发。把候选文件写在同目录私有临时文件，用 `python3 <本技能>/scripts/resolve.py --config <候选文件>` 预览工作流，核对哪些环节会用 heavy。获得授权后先备份，再原子替换。只报告路径、有效分工和例外。预览不调用模型，也不证明账号可用。
+
+各技能均可使用同一个只读解析器。无参数看默认工作流，传 `implement.code`、`verify`、`patrol.judgment` 等看对应人员，传 `codex.mid` 看单个候选。`--tier` 仅用于本次明确覆盖。将返回的 `target` 原样交给 T3。
+
+下面仅示意格式，实际使用本机核验过的值。
 
 ```json
 {
   "version": 1,
   "models": {
-    "gemini": {
-      "provider": "antigravity",
-      "standard": { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
-      "heavy":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } }
-    },
-    "claude": {
-      "provider": "claudeAgent",
-      "standard": { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
-      "heavy":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
-      "light":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
-      "mid":      { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } }
-    },
     "codex": {
       "provider": "codex",
-      "standard": { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } },
-      "heavy":    { "model": "<model-id>", "options": { "<nativeKey>": "<value>" } }
+      "light":    { "model": "<model-id>", "options": { "reasoningEffort": "low" } },
+      "mid":      { "model": "<model-id>", "options": { "reasoningEffort": "medium" } },
+      "standard": { "model": "<model-id>", "options": { "reasoningEffort": "high" } },
+      "heavy":    { "model": "<model-id>", "options": { "reasoningEffort": "xhigh" } }
     }
   },
   "workflow": {
-    "council":   ["claude", "codex", "gemini"],
-    "implement": {
-      "code":   "codex",
-      "prompt": "claude",
-      "ui":     "claude.heavy"
-    },
-    "verify":    ["claude", "codex", "gemini"],
-    "patrol":    { "mechanical": "claude.light", "judgment": "claude.mid", "deep": "claude.standard" }
+    "implement": { "code": "codex", "prompt": "codex", "ui": "codex.heavy" },
+    "council": ["codex"],
+    "verify": ["codex"],
+    "patrol": { "mechanical": "codex.light", "judgment": "codex.mid", "deep": "codex.standard" }
   }
 }
 ```
-
-写入后直接输出文件路径与最终生效的模型、档位和默认分工摘要即可，**不附带任何调用其他 `$t3-*` skill 的建议**。

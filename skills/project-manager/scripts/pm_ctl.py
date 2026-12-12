@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic control-plane ledger, staging worktree, Merge Train, and Deploy Train CLI for project-manager.
 
-Python 3.8+ standard library only. Stores all state under <git-common-dir>/pm/
-so the user's repository working tree, branch HEAD, and staging index stay clean.
+Python 3.8+ standard library only. Keeps project state under <git-common-dir>/pm/
+and shared PM model notes under ~/.config/t3-collab/experience/.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ VALID_CARRIERS = ("thread_launch", "thread_fork", "delegate", "direct")
 DEFAULT_DEPLOY_LEASE_TTL = 900
 VALID_PROFILES = ("worker", "council", "research", "impl", "verify", "d-mode")
 WRITABLE_PROFILES = ("worker", "impl", "d-mode")
-VALID_TIERS = ("standard", "heavy")
+VALID_TIERS = ("light", "mid", "standard", "heavy")
 VALID_PHASES = (
     "queued",
     "council",
@@ -1457,12 +1457,62 @@ def unlanded_commits(ledger: Dict[str, Any], repo: pathlib.Path) -> List[Dict[st
     return staging_commits(repo, land_cursor(ledger, repo), staging_branch)
 
 
-def _default_carrier(profile: str) -> str:
-    if profile == "d-mode":
-        return "thread_fork"
-    if profile in ("worker", "impl"):
-        return "thread_launch"
-    return "delegate"
+def _ensure_note(path: pathlib.Path) -> None:
+    """Publish a complete template once, even when two projects start together."""
+    if path.is_file() and not path.is_symlink():
+        return
+    template = pathlib.Path(__file__).resolve().parents[1] / "templates" / path.name
+    with tempfile.NamedTemporaryFile(dir=str(path.parent)) as draft:
+        draft.write(template.read_bytes())
+        draft.flush()
+        try:
+            os.link(draft.name, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file():
+                raise OrchError(f"expected a regular PM note: {path}")
+
+
+def pm_context(common_dir: pathlib.Path) -> Dict[str, str]:
+    project = state_dir_for(common_dir) / "pm.md"
+    models = pathlib.Path.home() / ".config/t3-collab/experience/models.md"
+    cases = models.parent / "cases"
+    try:
+        project.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        models.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cases.mkdir(mode=0o700, exist_ok=True)
+        for note in (project, models):
+            _ensure_note(note)
+    except OSError as exc:
+        raise OrchError(f"cannot initialize PM context: {exc}") from exc
+    return {"project": str(project), "models": str(models), "cases": str(cases)}
+
+
+def cmd_context(args: argparse.Namespace) -> Dict[str, str]:
+    _, primary, common_dir = resolve_repo_paths(args.repo)
+    paths = pm_context(common_dir)
+    if args.record is None:
+        return paths
+    summary = args.record.strip()
+    body = sys.stdin.read().strip()
+    if not body or not summary or len(summary.splitlines()) != 1:
+        raise OrchError("give --record a one-line conclusion and pipe case evidence to stdin")
+    now = datetime.datetime.now().astimezone()
+    models = pathlib.Path(paths["models"])
+    case = pathlib.Path(paths["cases"]) / now.strftime("%Y-%m") / (
+        now.strftime("%d-") + uuid.uuid4().hex[:12] + ".md"
+    )
+    try:
+        case.parent.mkdir(mode=0o700, exist_ok=True)
+        with case.open("x", encoding="utf-8") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(f"# {summary}\n\n{now.isoformat(timespec='seconds')} · {primary.name}\n\n{body}\n")
+        with models.open("a", encoding="utf-8") as index:
+            fcntl.flock(index, fcntl.LOCK_EX)
+            index.write(f"\n- {summary} [案例]({case.relative_to(models.parent)})\n")
+            index.flush()
+    except OSError as exc:
+        raise OrchError(f"cannot record PM case {case}: {exc}") from exc
+    return {**paths, "case": str(case)}
 
 
 def _apply_init_meta(ledger: Dict[str, Any], args: argparse.Namespace) -> None:
@@ -1485,6 +1535,7 @@ def _apply_init_meta(ledger: Dict[str, Any], args: argparse.Namespace) -> None:
 
 def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
     cur_wt, primary_wt, common_dir = resolve_repo_paths(args.repo)
+    context = pm_context(common_dir)
     base_ref = args.base_ref
     staging_branch = args.staging_branch
     with state_lock(common_dir):
@@ -1500,6 +1551,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
                 drift = home_drift(existing, home_wt)
                 return {
                     "already_initialized": True,
+                    "context": context,
                     "home_worktree": str(home_wt),
                     "main_worktree": str(home_wt),
                     "primary_worktree": str(primary_wt),
@@ -1578,6 +1630,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
         save_ledger(common_dir, ledger)
         return {
             "already_initialized": False,
+            "context": context,
             "home_worktree": str(home_wt),
             "main_worktree": str(home_wt),
             "primary_worktree": str(primary_wt),
@@ -1634,10 +1687,11 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
                 "id": t["id"],
                 "title": t["title"],
                 "profile": t.get("profile", "worker"),
-                "carrier": t.get("carrier") or _default_carrier(t.get("profile", "worker")),
+                "carrier": t.get("carrier") or "unknown",
                 "tier": t.get("tier", "standard"),
                 "phase": t.get("phase"),
                 "model": t.get("model"),
+                "reported_model": t.get("reported_model"),
                 "write_set": t.get("write_set") or [],
                 "depends_on": t.get("depends_on") or [],
                 "child_thread": t.get("child_thread"),
@@ -1761,7 +1815,7 @@ def cmd_task_add(args: argparse.Namespace) -> Dict[str, Any]:
             "id": tid,
             "title": args.title,
             "profile": args.profile,
-            "carrier": getattr(args, "carrier", None) or _default_carrier(args.profile),
+            "carrier": args.carrier or "delegate",
             "tier": args.tier,
             "phase": phase,
             "model": args.model,
@@ -1817,10 +1871,15 @@ def cmd_task_update(args: argparse.Namespace) -> Dict[str, Any]:
             task["profile"] = args.profile
         if getattr(args, "carrier", None) is not None:
             task["carrier"] = args.carrier
+        if ((args.tier is not None and args.tier != task.get("tier")) or
+                (args.model is not None and args.model != task.get("model"))):
+            task.pop("reported_model", None)
         if args.tier is not None:
             task["tier"] = args.tier
         if args.model is not None:
             task["model"] = args.model
+        if args.reported_model is not None:
+            task["reported_model"] = args.reported_model
         if args.child_thread is not None:
             task["child_thread"] = args.child_thread
         if getattr(args, "thread_link", None) is not None:
@@ -3192,6 +3251,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--force", action="store_true", help="Allow --reset even with un-handed-off staging commits.")
     p_init.set_defaults(func=cmd_init)
 
+    p_ctx = sub.add_parser("context", help="Initialize PM notes without touching the task ledger.")
+    p_ctx.add_argument("--record", metavar="CONCLUSION", help="Save a notable case from stdin and index it.")
+    p_ctx.set_defaults(func=cmd_context)
+
     p_status = sub.add_parser("status", aliases=["reconcile"], help="Reconcile ledger against live git worktrees and staging branch.")
     p_status.set_defaults(func=cmd_status)
 
@@ -3227,6 +3290,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--carrier", choices=VALID_CARRIERS)
     p_upd.add_argument("--tier", choices=VALID_TIERS)
     p_upd.add_argument("--model")
+    p_upd.add_argument("--reported-model", help="Model reported by the provider, when available.")
     p_upd.add_argument("--child-thread")
     p_upd.add_argument("--thread-link")
     p_upd.add_argument("--task-handle")

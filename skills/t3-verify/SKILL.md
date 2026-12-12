@@ -1,7 +1,7 @@
 ---
 name: t3-verify
 description: 在 T3 Code 中执行先立 Proof 再多模型并行验收：主控先实跑验证产出 Proof 证据包，再派多个全新异构模型审 Proof 漏洞与实证打假，一轮汇总收口。用户显式调用 `$t3-verify` 时使用。
-argument-hint: "[heavy] [可选模型列表覆盖] [验收意图或范围说明]"
+argument-hint: "[light|mid|standard|heavy] [可选模型列表覆盖] [验收意图或范围说明]"
 disable-model-invocation: true
 ---
 
@@ -19,7 +19,9 @@ disable-model-invocation: true
 2. 读取 `~/.config/t3-collab/config.json`（确认 `version == 1`）。若配置缺失、格式无效，或本次选用的 `(provider, model, options)` 不在 `orchestrator_capabilities` 可用清单（`canRunChildTask: true` 且选项合法）中，**立即停止并直接报告 `~/.config/t3-collab/config.json` 缺失或失效的具体条目与原因**，严禁私自替补其他模型或 provider。
 3. **参验模型与档位**：
    - 默认取 `workflow.verify` 全部条目（各开全新上下文 `delegate_task`，不继承父对话历史）；支持用户显式指定子集；
-   - 默认使用 `standard` 档；参数包含 `heavy`（或「重档」「升档」）时全员切到 `heavy` 档。若条目写成 `"<alias>.<tier>"`（如 `"codex.heavy"`），默认按其指定档位解析 `models.<alias>.<tier>`（传 `heavy` 时仍统一用 `heavy`）。
+   - 用 `python3 <同级 t3-setup>/scripts/resolve.py verify` 解析对应工作流。支持 `light / mid / standard / heavy`。只在用户明确覆盖档位时传 `--tier`，否则保留条目档位，裸别名取 standard。PM 已为本任务选定的目标优先于默认偏好，不向其他环节传递升档。
+
+   - 要求异构复核时按实际实现方筛选，优先另一厂商。缺少实际型号时标明依据，不把同一模型的新会话算作跨模型。用户明确要求全员时保留全部结果并标明关系。
 
 ## 2. 阶段 1：主控先按真实流程立 Proof（空手不送审）
 
