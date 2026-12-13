@@ -2,7 +2,7 @@
 """Live board for project-manager: a loopback HTTP server plus one self-contained page.
 
 Python 3.8+ standard library only. The server reads <git-common-dir>/pm/ledger.json on
-every poll, asking git (read-only) about the staging branch and, on a task's own page, about the
+in the background, sampling the configured health probe and asking git (read-only) about the
 files that task has changed. It writes in two places only, both through pm_ctl under the
 ledger lock and both only for a request from its own page: the user's answer to a decision the
 control plane filed with `pm_ctl.py ask`, and a retry of laying merged changes onto the
@@ -14,6 +14,7 @@ renders.
   GET  /api/state                   every task, grouped for the board, plus decisions waiting for the user
   GET  /api/task/<id>               one task in full: agents, steps, scope, live file changes
   POST /api/attention/<id>/answer   the user's pick; same-origin requests from the page only
+  POST /api/health/refresh          request a fresh probe sample (same-origin only)
   POST /api/handoff/retry           lay what is merged onto the home worktree; same-origin only
 
 Started through `pm_ctl.py serve`; the background instance records itself in
@@ -33,7 +34,9 @@ import json
 import os
 import pathlib
 import re
+import selectors
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -645,9 +648,12 @@ def _task_view(
         "status_label": "",
         "status_hint": "",
         "tone": "running",
+        "depends_on": task.get("depends_on") or [],
+        "thread_link": ctl.clean_thread_link(task.get("thread_link")),
+        "reported_model": task.get("reported_model"),
         "model": task.get("model"),
-        "model_label": model_label(task.get("model")),
-        **_brand_fields(task.get("model")),
+        "model_label": model_label(task.get("reported_model") or task.get("model")),
+        **_brand_fields(task.get("reported_model") or task.get("model")),
         "tier": task.get("tier") or "standard",
         "started_at": task.get("started_at") or task.get("created_at"),
         "updated_at": task.get("updated_at"),
@@ -661,6 +667,14 @@ def _task_view(
         "note_at": task.get("note_at") or None,
         "summary": task.get("summary") or None,
     }
+    view["tier_label"] = TIER_LABELS.get(task.get("tier"))
+    current = next((a for a in agents if a["status"] == "running" and not a["derived"]), None)
+    owner = current or next((a for a in agents if a["thread_link"]), None)
+    if owner:
+        view["thread_link"] = owner["thread_link"] or view["thread_link"]
+        if owner["model"] and (not view["model_label"] or (current and owner["role"] not in ("implement", "fix"))):
+            view["model_label"] = model_label(owner["model"])
+            view.update(_brand_fields(owner["model"]))
     deltas = len(task.get("deltas") or [])
     view["pending_deltas"] = deltas
     view["delta_label"] = f"追加要求 {deltas} 条待并入" if deltas else None
@@ -889,7 +903,7 @@ def _worktree_diff(worktree: pathlib.Path, base_sha: Optional[str]) -> Dict[str,
                 entry["deleted"] = None if entry["added"] is None else 0
         if entry.get("kind") != "renamed":
             entry["kind"] = _change_kind(code)
-    return _diff_payload("worktree", title, list(by_path.values()))
+    return dict(_diff_payload("worktree", title, list(by_path.values())), dirty=bool(status))
 
 
 def _commit_diff(cwd: pathlib.Path, sha: str, cache: Dict[str, Any]) -> Dict[str, Any]:
@@ -1068,10 +1082,165 @@ def _landing_view(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+STALL_SECONDS = 30 * 60
+WORKTREE_SAMPLE_SECONDS = 12
+VIEWER_IDLE_SECONDS = 60
+TIER_LABELS = {"light": "轻量", "mid": "中档", "standard": "标准", "heavy": "高阶"}
+
+
+def _model_ids(labels):
+    return {(model_label(m) or "").casefold() for label in labels for m in ctl.model_names(label)}
+
+
+def _efficiency(tasks, completed):
+    tiers = dict.fromkeys(ctl.VALID_TIERS, 0)
+    passed = reworked = requests = findings = unknown = 0
+    durations = []
+    for task in tasks:
+        if task.get("phase") == "queued":
+            continue
+        tier = task.get("tier")
+        if tier in tiers:
+            tiers[tier] += 1
+        else:
+            unknown += 1
+        if task.get("phase") in ("merged", "done"):
+            start = _parse_time(task.get("created_at"))
+            end = _parse_time(task.get("merged_at") or task.get("finished_at") or task.get("updated_at"))
+            if start and end and end >= start:
+                durations.append((end - start).total_seconds())
+
+        agents = [a for a in ctl.normalize_agents(task) if not a["derived"]]
+        writers = [a["model"] for a in agents if a["role"] == "implement" and a["model"]]
+        if task.get("profile", "worker") in ctl.WRITABLE_PROFILES or writers:
+            writers = [task["reported_model"]] if task.get("reported_model") else writers or [task.get("model")]
+        # Compare model identities, ignoring provider prefixes. Missing identities prove nothing.
+        identities = _model_ids(writers)
+        first = []
+        for a in agents:
+            if a["role"] != "verify" or not identities:
+                continue
+            reviewers = _model_ids([a["model"]])
+            if not reviewers or not reviewers.isdisjoint(identities):
+                continue
+            requests += a["status"] == "changes_requested"
+            findings += len(a["findings"])
+            if a["round"] == 1:
+                first.append(a["status"])
+        if "changes_requested" in first:
+            reworked += 1
+        elif first and all(status == "approved" for status in first):
+            passed += 1
+    return dict(tiers=tiers, unknown_tier=unknown, first_pass=passed, reworked=reworked,
+                reviewed=passed + reworked, changes_requested=requests, findings=findings,
+                delivered=len(completed), deployed=sum(bool(t.get("deployed")) for t in completed),
+                median_seconds=statistics.median(durations) if durations else None, timed=len(durations))
+
+
+def _pulse(ledger, now, pending, active, queued, workers, dirty, last_changed_at=None):
+    pulse = dict(ledger["pulse"])
+    mode = pulse["mode"]
+    last = _parse_time(pulse["last_activity_at"])
+    changed = _parse_time(last_changed_at)
+    if changed and (not last or changed > last):
+        # Keep display time and silence duration on the same clock. Never write a sample to the ledger.
+        last = changed
+        pulse.update(last_activity_at=last_changed_at, last_event="工作树已更新")
+    recent = last and (_parse_time(now) - last).total_seconds() <= STALL_SECONDS
+    if pending:
+        state, label = "waiting_user", "等你拍板"
+    elif mode in ("paused", "milestone_done", "waiting_user"):
+        state = mode
+        label = {"paused": "已暂停", "milestone_done": "阶段完成", "waiting_user": "等你拍板"}[mode]
+    elif workers or (active and recent):
+        state, label = "advancing", "自主推进中"
+    elif (active or queued) and last and not recent:
+        state, label = "stalled", "疑似停滞"
+    elif queued:
+        state, label = "queued", "等待派工"
+    else:
+        state, label = "idle", "暂无推进记录" if active else "暂无在办任务"
+    return dict(pulse, effective_mode=state, label=label, running=len(workers), dirty=dirty)
+
+
+def _workspace_paths(tasks):
+    for task in tasks:
+        if task.get("phase") not in ctl.ACTIVE_PHASES or task.get("phase") == "queued":
+            continue
+        if task.get("worktree"):
+            yield task["worktree"]
+        for agent in task.get("agents") or []:
+            if isinstance(agent, dict) and agent.get("status") == "running" and agent.get("worktree"):
+                yield agent["worktree"]
+
+
+def _workspace_stats(path):
+    # Compare to HEAD: committed changes since dispatch must not keep a silent PM green.
+    try:
+        diff = _worktree_diff(pathlib.Path(path), None)
+        if diff["source"] != "unavailable":
+            return {k: diff[k] for k in ("file_count", "added", "deleted", "counts_partial", "dirty")}
+    except Exception:
+        pass  # worktree disappeared or git timed out
+    return None
+
+
+def _observe_worktree(path, previous, *, resuming=False):
+    stats = _workspace_stats(path)
+    if stats is None:
+        return None
+    # A dirty checkout may have been handed back hours ago. The first successful read is a baseline.
+    # Changes during an unobserved interval cannot be dated to the moment the board reopens.
+    changed = previous and not resuming and any(previous.get(k) != value for k, value in stats.items())
+    return dict(stats, last_changed_at=ctl.utc_now() if changed else (previous or {}).get("last_changed_at"))
+
+
+def _project_view(ctx, now, attention, active, queued, completed, diffs):
+    ledger = ctx["ledger"]
+    paths = set(_workspace_paths(ctx["tasks"]))
+    if diffs is None:  # direct callers; HTTP always supplies the background sampler's snapshot
+        diffs = {path: _workspace_stats(path) for path in paths}
+    dirty = any((diffs.get(path) or {}).get("dirty") for path in paths)
+    changes = [(diffs.get(path) or {}).get("last_changed_at") for path in paths]
+    last_changed_at = max(filter(None, changes), default=None)  # UTC timestamps from ctl.utc_now()
+    workers = []
+    unstaffed = []
+    for view in active:
+        task = ctx["by_id"][view["id"]]
+        running = [a for a in ctl.normalize_agents(task) if not a["derived"] and a["status"] == "running"]
+        if not running:
+            unstaffed.append(dict(task_id=view["id"], title=view["title"], thread_link=view["thread_link"],
+                                  diff=diffs.get(task.get("worktree")), has_worktree=bool(task.get("worktree")),
+                                  role=view["status_label"], model=view["model_label"], tier=view["tier_label"]))
+        for agent in running:
+            path = agent["worktree"] or task.get("worktree")
+            role = agent["role"]
+            model = agent["model"] or task.get("model")
+            if role in ("fix", "implement"):
+                model = task.get("reported_model") or model
+            workers.append(dict(task_id=view["id"], title=view["title"], id=agent["id"],
+                                role={"implement": "实现", "council": "会诊"}.get(role, ROLE_LABELS[role]),
+                                model=model_label(model), tier=TIER_LABELS.get(task.get("tier")),
+                                started_at=agent["started_at"] or view["started_at"],
+                                thread_link=agent["thread_link"] or view["thread_link"],
+                                diff=diffs.get(path), has_worktree=bool(path)))
+    done = {t["id"] for t in completed}
+    milestones = []
+    for item in ledger["milestones"]:
+        ids = item.get("task_ids") or []
+        milestones.append(dict(item, completed=len(done.intersection(ids)), total=len(ids)))
+    return dict(pulse=_pulse(ledger, now, attention, active, queued, workers, dirty, last_changed_at),
+                workers=workers, unstaffed=unstaffed, goal=ledger["goal"], milestones=milestones, risks=ledger["risks"],
+                efficiency=_efficiency(ctx["tasks"], completed))
+
+
 def build_state(
     common_dir: pathlib.Path,
     fallback_cwd: Optional[pathlib.Path] = None,
     stat_cache: Optional[Dict[str, Any]] = None,
+    *,
+    diffs=None,
+    health=None,
 ) -> Dict[str, Any]:
     """Everything the board needs for one refresh, grouped and worded for display."""
     now = ctl.utc_now()
@@ -1167,6 +1336,9 @@ def build_state(
     return {
         "ok": True,
         "initialized": True,
+        **_project_view(ctx, now, attention, active, queued, completed, diffs),
+        "health": (health or {"label": ledger["health_probe"].get("label", "线上健康"), "refreshing": True})
+                  if ledger.get("health_probe") else None,
         "now": now,
         "poll_interval_ms": POLL_INTERVAL_MS,
         "repo": {"name": _repo_name(ledger, common_dir), "branch": ledger.get("orig_branch")},
@@ -1712,6 +1884,116 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
   .step[data-status="in_progress"] .mark::before { opacity: .22; }
   .av > i[data-tone="running"] { box-shadow: 0 0 0 2px var(--run-halo); }
 }
+
+/* Project overview. Keep the reading measure of the existing list and detail pages. */
+main { max-width: 1240px; }
+#view-task, #task-list { width: 100%; max-width: 760px; margin: auto; }
+.bar { padding-inline: max(18px, (100% - 1204px)/2); }
+.bar-main { align-items: center; }
+.switch { display:flex; gap:2px; padding:3px; background:var(--sunken); border-radius:99px; margin-left:auto; }
+.switch button, .action { padding:5px 12px; border-radius:99px; font-size:12px; white-space:nowrap; }
+.switch [aria-pressed=true] { background:var(--solid); box-shadow:var(--shadow); font-weight:600; }
+.action { background:var(--sunken); color:var(--text-2); }
+.action:hover, .switch button:hover { color:var(--accent); }
+.action:disabled { color:var(--text-3); }
+.live[data-state=live] i { background:var(--ok); animation:none; }
+#view-list, .stack, #overview { gap:16px; }
+#overview, .stack { display:grid; align-items:start; grid-template-columns:minmax(0,1fr); }
+#overview { grid-template-columns:minmax(0,1.75fr) minmax(342px,1fr); }
+.glass { min-width:0; padding:18px 20px; border-radius:calc(var(--r) + 3px); background:var(--glass);
+  border:1px solid var(--edge); box-shadow:var(--shadow); backdrop-filter:saturate(160%) blur(24px); }
+.glass h2, .glass h3, .glass p { margin:0; }
+.glass h2 { font-size:15px; font-weight:650; letter-spacing:.01em; }
+.glass h3 { font-size:14px; font-weight:600; }
+.glass h2 small { font-size:12px; color:var(--text-2); margin-left:8px; font-weight:400; }
+.glass p { margin-top:5px; }
+.cap, .lineup { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; }
+.cap { justify-content:space-between; margin-bottom:12px; }
+.cap > *, .lineup > * { min-width:0; }
+.muted, .stamp, .glass small { font-size:12px; color:var(--text-2); }
+.hero { padding:20px 24px; background:linear-gradient(115deg,var(--glass),var(--glass-quiet)),var(--glass-quiet); }
+.hero h1 { margin:10px 0 16px; font-size:clamp(20px,2vw,27px); font-weight:650; letter-spacing:-.02em; line-height:1.35; }
+.hero .stamp { margin-left:4px; }
+.beacon { display:inline-flex; gap:8px; align-items:center; padding:5px 12px; border-radius:99px; font-weight:600; background:var(--sunken); }
+.beacon::before { content:""; width:8px; height:8px; border-radius:50%; background:currentColor; }
+.beacon.advancing { background:rgba(52,199,89,.13); color:light-dark(#137537,#69db90); }
+.beacon.advancing::before { background:var(--ok); box-shadow:0 0 0 4px rgba(52,199,89,.15); animation:breathe 2s infinite; }
+.beacon.waiting_user { color:var(--warn); background:var(--warn-soft); }
+.beacon.stalled { color:var(--bad); background:var(--bad-soft); }
+.runway { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; padding-top:14px; border-top:1px solid var(--line); }
+.runway div { position:relative; padding-right:14px; font-size:14px; font-weight:550; }
+.runway div:first-child:after { content:"→"; position:absolute; right:0; top:12px; color:var(--text-3); }
+.runway div:last-child { padding-left:18px; border-left:1px solid var(--line-strong); padding-right:0; }
+.runway small { display:block; font-weight:400; margin-bottom:4px; }
+.head.is-ask { color:var(--warn); }
+.asks { border-color:var(--edge); box-shadow:var(--shadow); }
+.ask { padding:14px 20px; }
+.ask-opts { grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:10px; }
+.graph-scroll { overflow:auto; max-height:480px; }
+#dag { position:relative; display:grid; gap:32px; padding:4px 2px; }
+#dag svg { position:absolute; inset:0; color:var(--text-3); stroke-width:1.35; pointer-events:none; }
+.level { display:grid; gap:12px; align-content:space-evenly; min-width:0; }
+.node, .desk { position:relative; padding:12px; border-radius:14px; background:var(--glass); border:1px solid var(--line); }
+.node { display:flex; flex-direction:column; gap:6px; justify-content:center; }
+.node[data-tone=running] { border-color:var(--accent-line); }
+.node .lineup, .desk .lineup { gap:4px 6px; }
+.node .tid, .desk .tid { max-width:100%; }
+.node strong { font-size:13px; font-weight:600; }
+.jump { margin-left:auto; position:relative; z-index:1; color:var(--accent); font-size:12px; white-space:nowrap; }
+.jump:hover, .glass a:hover { text-decoration:underline; text-underline-offset:3px; }
+.target::after { content:""; position:absolute; inset:0; border-radius:14px; }
+.node:has(.target:hover), .desk:has(.target:hover) { background:var(--surface); }
+#graph-note:not(:empty) { margin-top:8px; }
+.desks { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(246px,100%),1fr)); gap:10px; }
+#floor p.muted { margin:10px 0 6px; }
+.desk h3 { margin:9px 0 4px; }
+.desk time { font:600 13px var(--mono); margin-left:auto; }
+.desk .jump { margin:0 0 0 6px; }
+.desk footer { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; border-top:1px solid var(--line); margin-top:12px; padding-top:9px; font-size:12px; }
+.desk code { font:12px var(--mono); }
+.track, .risk, .glass details { padding-top:12px; margin-top:12px; border-top:1px solid var(--line); }
+.track .lineup + .lineup { margin-top:10px; }
+.track .lineup small { margin-left:auto; }
+.track b { font-weight:600; }
+.meter { height:5px; margin:7px 0 10px; border-radius:6px; background:var(--sunken); overflow:hidden; }
+.meter i { display:block; height:100%; background:var(--seg-done); border-radius:inherit; }
+.glass summary { cursor:pointer; color:var(--text-2); font-size:12px; }
+.glass details a { color:var(--accent); }
+.risk h3 { margin:6px 0 2px; }
+.risk a { margin-left:auto; }
+.scores { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:12px 0; }
+.score { padding:10px 12px; background:var(--hover); border-radius:12px; }
+.score strong { display:block; font-size:19px; margin-top:3px; }
+.score small { display:block; font-size:11.5px; }
+.tiers { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin-top:14px; }
+.tiers .meter { margin-bottom:3px; }
+#health .scores { grid-template-columns:repeat(auto-fit,minmax(min(136px,100%),1fr)); margin-bottom:0; }
+#health .score strong { font-size:17px; }
+#health-error, .glass .error { color:var(--bad); }
+.glass .warn { color:var(--warn); }
+@media (max-width:1020px) {
+  #overview { grid-template-columns:minmax(0,1fr); }
+  .stack { display:contents; }
+  #goal { grid-row:3; }
+  .glass { padding:16px; }
+  .hero { padding:18px 20px; }
+  .runway div { font-size:13px; text-wrap:balance; }
+  .node { padding:10px; }
+  #dag { gap:24px; }
+}
+@media (min-width:561px) and (max-width:680px) {
+  .runway { gap:10px; grid-template-columns:1fr 1fr; }
+  .runway div:last-child { grid-column:1 / -1; padding:0; border:0; }
+  .runway div:last-child small { display:inline; margin-right:12px; }
+}
+@media (max-width:560px) {
+  .runway { grid-template-columns:minmax(0,1fr); gap:10px; }
+  .runway div:last-child { border:0; padding:0; }
+  .runway div:first-child:after { display:none; }
+  .runway small { display:inline-block; min-width:84px; margin:0; }
+  .switch button { padding-inline:8px; }
+}
+@media (prefers-reduced-motion:reduce) { .beacon.advancing::before { animation:none; } }
 </style>
 </head>
 <body>
@@ -1745,6 +2027,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
   <div class="bar-main" id="bar-list">
     <span class="repo" id="repo"></span>
     <span id="integ-slot"></span>
+    <nav class="switch" aria-label="看板视图"><button data-page="overview" aria-pressed="true">项目总览</button><button data-page="tasks" aria-pressed="false">任务清单</button></nav>
   </div>
   <div class="bar-main is-task" id="bar-task" hidden></div>
   <span class="live" id="live" data-state="live" title="每 2 秒自动刷新"><i></i><span id="live-text">实时</span></span>
@@ -1752,13 +2035,35 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
 <main id="app">
   <div class="problem" id="problem" hidden></div>
   <div class="view" id="view-list">
+    <section id="pulse" class="glass hero" hidden></section>
     <section id="sec-ask" hidden><h2 class="head is-ask"><span id="ask-label"></span><b id="n-ask"></b></h2><div class="asks" id="asks"></div></section>
     <section id="sec-land" hidden><div class="lands" id="lands"></div></section>
     <section id="sec-alert" hidden><h2 class="head">需要处理 <b id="n-alert"></b></h2><div class="group" id="alert"></div></section>
+    <div id="overview" hidden>
+      <div class="stack">
+        <section class="glass" id="dispatch">
+          <div class="cap"><h2>派工与依赖</h2><button class="action" id="history">全部历史</button></div>
+          <div class="graph-scroll"><div id="dag"></div></div>
+          <div class="muted" id="graph-note"></div>
+        </section>
+        <section class="glass" id="floor"></section>
+        <section class="glass" id="health" hidden>
+          <div class="cap"><h2 id="health-label"></h2><button class="action" id="refresh">立即刷新探针</button></div>
+          <div id="health-error" role="status"></div><div id="health-body"></div>
+        </section>
+      </div>
+      <div class="stack">
+        <section class="glass" id="goal" hidden></section>
+        <section class="glass" id="risks"></section>
+        <section class="glass" id="efficiency"></section>
+      </div>
+    </div>
+    <div id="task-list" class="view">
     <section id="sec-active" hidden><h2 class="head"><button class="head-btn" type="button" data-toggle-section="active" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg><span>进行中</span><b id="n-active"></b></button><button class="head-act" type="button" id="cards-all" data-cards-all="" hidden></button></h2><div class="cards" id="active"></div></section>
     <section id="sec-queued" hidden><h2 class="head"><button class="head-btn" type="button" data-toggle-section="queued" aria-expanded="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg><span>排队</span><b id="n-queued"></b></button></h2><div class="group is-quiet" id="queued"></div></section>
     <div class="empty" id="empty" hidden></div>
     <section id="sec-folds" hidden><div class="folds" id="folds"></div></section>
+    </div>
   </div>
   <div class="view" id="view-task" hidden>
     <div id="d-head"></div>
@@ -1796,7 +2101,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
     openSteps: {}, openAgents: {}, seen: {}, first: true,
     prefs: { sections: {}, cards: {}, folds: {} }, prefKey: null,
     fails: 0, timer: null, seq: 0, inApp: false, listScroll: 0, hadSelection: false,
-    asks: {}, uiVersion: null,
+    asks: {}, uiVersion: null, page: "overview", history: false, etag: null,
     land: { state: 'idle', msg: '', tone: '', until: 0, shown: false }
   };
   var RECEIPT_MS = 2600;  /* how long "已通知主控" stays after the answer is in */
@@ -1817,7 +2122,8 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
   function ago(iso) {
     var secs = Math.max(0, Math.floor((serverNow() - Date.parse(iso)) / 1000));
     if (isNaN(secs)) return '';
-    if (secs < 60) return '刚刚';
+    if (secs < 5) return '刚刚';
+    if (secs < 60) return secs + ' 秒前';
     if (secs < 3600) return Math.floor(secs / 60) + ' 分钟前';
     if (secs < 86400) return Math.floor(secs / 3600) + ' 小时前';
     return Math.floor(secs / 86400) + ' 天前';
@@ -1827,6 +2133,11 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
     for (i = 0; i < nodes.length; i++) {
       var a = clock(nodes[i].getAttribute('data-since'));
       if (nodes[i].textContent !== a) nodes[i].textContent = a;
+    }
+    for (const el of document.querySelectorAll('[data-silent]')) {
+      const minutes = Math.floor((serverNow() - Date.parse(el.dataset.silent)) / 60000);
+      const text = minutes + ' 分钟';
+      if (el.textContent !== text) el.textContent = text;
     }
     nodes = document.querySelectorAll('[data-ago]');
     for (i = 0; i < nodes.length; i++) {
@@ -2039,6 +2350,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
     if (note) body.note = note;
     function close(state, text) {
       st.state = state; st.receipt = text; st.closedAt = Date.now();
+      schedule(0);
       render();
       setTimeout(render, RECEIPT_MS + 60);
     }
@@ -2258,12 +2570,285 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
         '<div class="fold-body group"' + (open ? '' : ' hidden') + '>' + rows + '</div></div>';
     }).join('');
   }
+  function badge(text, tone) {
+    return '<span class="tag lite" data-tone="' + esc(tone) + '">' + esc(text) + '</span>';
+  }
+  function jump(item) {
+    return item.thread_link ? '<a class="jump" href="' + esc(item.thread_link) + '" aria-label="打开关联线程">线程 ↗</a>' : '';
+  }
+  function titleLink(id, title) {
+    return '<a class="target" href="' + esc(taskHref(id)) + '">' + esc(title) + '</a>';
+  }
+  function relative(iso) {
+    return iso ? '<time data-ago="' + esc(iso) + '" title="' + esc(iso) + '"></time>' : '时间未记录';
+  }
+  function heroHtml(d) {
+    const p = d.pulse, lead = d.active_tasks[0] || d.queued_tasks[0];
+    const title = p.headline || (lead ? lead.id + ' · ' + lead.title : d.goal.title || '等待下一项安排');
+    const quiet = p.effective_mode === 'stalled' ? '<span class="error">已静默 <time data-silent="' +
+      esc(p.last_activity_at) + '"></time>，没有成员在运行</span>' : '';
+    const step = (label, text) => '<div><small>' + label + '</small>' + esc(text || '尚未记录') + '</div>';
+    return '<div class="lineup"><span class="beacon ' + esc(p.effective_mode) + '">' + esc(p.label) +
+      '</span><span class="stamp">最近动作：' + relative(p.last_activity_at) +
+      (p.last_event ? ' · ' + esc(p.last_event) : '') + '</span>' + quiet + '</div><h1>' + esc(title) + '</h1>' +
+      '<div class="runway">' + step('下一步', p.next_step) + step('自主推进至', p.runway_until) +
+      step('下次请你拍板', p.next_human_gate) + '</div>';
+  }
+
+  function renderGoal(d) {
+    const g = d.goal, tracks = new Map();
+    d.milestones.forEach(m => {
+      if (!tracks.has(m.track)) tracks.set(m.track, []);
+      tracks.get(m.track).push(m);
+    });
+    show($('goal'), !!(g.title || g.summary || tracks.size));
+    let html = '<div class="cap"><h2>项目目标与里程碑</h2></div><h3>' + esc(g.title) + '</h3>' +
+      (g.summary ? '<p class="muted">' + esc(g.summary) + '</p>' : '');
+    const states = {planned:['计划中','quiet'], in_progress:['进行中','running'], done:['已完成','done'], blocked:['受阻','attention']};
+    tracks.forEach((items, track) => {
+      const done = items.filter(m => m.status === 'done').length;
+      html += '<div class="track"><div class="lineup"><b>' + esc(track) + '</b><small>里程碑 ' + done + ' / ' + items.length +
+        '</small></div>' + meter(done, items.length);
+      items.forEach(m => {
+        const state = states[m.status] || ['未记录','quiet'];
+        html += '<div class="lineup">' + badge(...state) + '<span>' + esc(m.title) + '</span>' +
+          (m.total ? '<small>任务 ' + m.completed + ' / ' + m.total + '</small>' : '') + '</div>' +
+          (m.note ? '<p class="muted">' + esc(m.note) + '</p>' : '');
+      });
+      html += '</div>';
+    });
+    patch($('goal'), html);
+  }
+
+  function renderRisks(items) {
+    const kinds = {blocker:'阻塞', escalation:'一线上报', deferred:'延后事项', followup:'跟进'};
+    const levels = {high:['高风险','failed'], medium:['中风险','attention'], low:['低风险','quiet']};
+    function row(r) {
+      const origin = r.task_id ? '<a href="' + esc(taskHref(r.task_id)) + '">' + esc(r.task_id) + ' ›</a>' : '';
+      const kind = r.status === 'deferred' ? '已延后' : kinds[r.kind];
+      return '<div class="risk"><div class="lineup">' + badge(...(levels[r.severity] || ['未分级','quiet'])) +
+        '<small>' + esc(kind) + '</small>' + origin + '</div><h3>' + esc(r.title) + '</h3>' +
+        (r.detail ? '<p class="muted">' + esc(r.detail) + '</p>' : '') +
+        '<p>处置 · ' + esc(r.disposal || '尚未记录') + '</p></div>';
+    }
+    const open = items.filter(r => r.status !== 'resolved');
+    open.sort((a,b) => Object.keys(levels).indexOf(a.severity) - Object.keys(levels).indexOf(b.severity));
+    const closed = items.filter(r => r.status === 'resolved');
+    const expanded = $('risks').querySelector('details[open]');
+    patch($('risks'), '<h2>风险与延后事项</h2>' + (open.map(row).join('') || '<p class="muted">暂无未解决的风险</p>') +
+      (closed.length ? '<details><summary>已解决 · ' + closed.length + '</summary>' + closed.map(row).join('') + '</details>' : ''));
+    if (expanded && closed.length) $('risks').querySelector('details').open = true;
+  }
+
+  function renderFloor(d) {
+    const desk = w => {
+      const diff = w.diff;
+      let stats = !w.has_worktree ? '未关联工作树' : '暂未读到改动';
+      if (diff) stats = diff.file_count + ' 个文件' + (diff.counts_partial ? ' · 行数未统计完整' :
+        '<code>+' + diff.added + '　−' + diff.deleted + '</code>');
+      return '<article class="desk"><div class="lineup"><span class="tid">' + esc(w.task_id) + '</span>' +
+        badge(w.role, w.started_at ? 'running' : 'quiet') + (w.started_at ? '<time data-since="' + esc(w.started_at) + '"></time>' : '') +
+        jump(w) + '</div><h3>' + titleLink(w.task_id, w.title) + '</h3><div class="muted">' +
+        esc([w.model || '未记录模型', w.tier].filter(Boolean).join(' · ')) + '</div><footer>' + stats + '</footer></article>';
+    };
+    const desks = d.workers.map(desk);
+    const others = d.unstaffed.length ? '<p class="muted">在办任务 · 未登记运行中的成员</p><div class="desks">' +
+      d.unstaffed.map(desk).join('') + '</div>' : '';
+    const waiting = d.queued_tasks.map(t => '<a href="' + esc(taskHref(t.id)) + '">' + esc(t.id + ' ' + t.title) + '</a>');
+    const idle = d.unstaffed.length ? '' : '工位空闲';
+    patch($('floor'), '<div class="cap"><h2>在线工位<small>' + desks.length + ' 个</small></h2></div>' +
+      (desks.length ? '<div class="desks">' + desks.join('') + '</div>' : '<div class="muted">' + idle +
+        (waiting.length ? '<p>排队 · ' + waiting.join('、') + '</p>' : '') + '</div>') + others);
+  }
+
+  function meter(n, total) {
+    return '<div class="meter"><i style="width:' + (total ? 100 * n / total : 0) + '%"></i></div>';
+  }
+  function score(label, value, hint, tone) {
+    return '<div class="score"><span class="muted">' + esc(label) + '</span><strong class="' +
+      (tone === 'error' || tone === 'warn' ? tone : '') + '">' + esc(value == null ? '—' : value) +
+      '</strong>' + (hint ? '<small>' + esc(hint) + '</small>' : '') + '</div>';
+  }
+  function duration(s) {
+    if (s == null) return '—';
+    if (s < 60) return Math.round(s) + ' 秒';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟';
+    return Math.floor(s / 3600) + ' 小时 ' + Math.floor(s / 60) % 60 + ' 分';
+  }
+  function efficiencyHtml(e) {
+    const names = {light:'轻量',mid:'中档',standard:'标准',heavy:'高阶'};
+    const total = Object.values(e.tiers).reduce((a,b) => a+b, 0);
+    const rate = e.reviewed >= 20 ? Math.round(e.first_pass / e.reviewed * 100) + '% · ' : '';
+    const bars = Object.keys(names).map(k => '<div><span class="muted">' + names[k] + '</span> ' + e.tiers[k] +
+      meter(e.tiers[k], total) + '</div>').join('');
+    return '<h2>派工与交付效率</h2><div class="scores">' +
+      score('首轮通过', e.reviewed ? e.first_pass + ' / ' + e.reviewed : '—', rate + '首轮返修 ' + e.reworked + ' 单') +
+      score('异构复核打回', e.changes_requested + ' 次', '发现 ' + e.findings + ' 个问题') +
+      score('交付周期中位数', duration(e.median_seconds), '有时间记录 ' + e.timed + ' 单') +
+      score('已交付', e.delivered + ' 单', '已部署 ' + e.deployed + ' 单') + '</div>' +
+      '<div class="muted">派工档位 · 已记录 ' + total + ' 单' + (e.unknown_tier ? '，缺档位 ' + e.unknown_tier + ' 单' : '') +
+      '</div><div class="tiers">' + bars + '</div><details><summary>统计口径</summary>' +
+      '<p>按已派任务的请求档位计数。复核仅统计实现与复核模型均有记录且不同的任务。首轮多人复核需全部明确通过，有一次打回就算返修。问题数包括各轮记录。</p>' +
+      '<p>交付含已合入和已完成任务，周期从创建算起。旧任务缺完成时间时用最后更新时间估算。部署以可核实的部署记录为准。</p></details>';
+  }
+
+  function renderHealth(h) {
+    show($('health'), !!h);
+    if (!h) return;
+    $('health-label').textContent = h.label;
+    $('refresh').disabled = !!h.refreshing || !!ui.refreshing;
+    $('refresh').textContent = $('refresh').disabled ? '刷新中…' : '立即刷新探针';
+    const tags = {ok:['正常','done'], warn:['需关注','attention'], error:['异常','failed']};
+    const metrics = (h.metrics || []).map(m => score(m.label, m.value, m.hint, m.tone));
+    patch($('health-body'), '<div class="lineup">' + badge(...(tags[h.status] || ['采样中','quiet'])) +
+      esc(h.headline) + (h.updated_at ? '<small>' + relative(h.updated_at) + '</small>' : '') + '</div>' +
+      (h.alerts || []).map(a => '<p class="warn">' + esc(a) + '</p>').join('') +
+      (metrics.length ? '<div class="scores">' + metrics.join('') + '</div>' : ''));
+  }
+  $('refresh').onclick = async function () {
+    if (this.disabled) return;
+    ui.refreshing = this.disabled = true;
+    this.textContent = '刷新中…';
+    $('health-error').textContent = '';
+    try {
+      const res = await fetch('api/health/refresh', {method:'POST', headers:{'X-Dispatch-Request':'1'}});
+      if (!res.ok) throw new Error();
+    } catch (_) {
+      $('health-error').textContent = '刷新请求失败，请重试';
+    } finally {
+      ui.refreshing = false;
+      ui.etag = null;
+      schedule(150);
+    }
+  };
+
+  /* Limit only historical ancestors. A broken dependency or cycle must never hide current work. */
+  function renderGraph(d) {
+    const live = d.active_tasks.concat(d.queued_tasks);
+    const all = live.concat(d.completed_tasks, d.failed_tasks);
+    const byId = new Map(all.map(t => [t.id, t]));
+    const selected = new Set((ui.history ? all : live).map(t => t.id));
+    if (!ui.history) {
+      if (!live.length) d.completed_tasks.slice(0,3).forEach(t => selected.add(t.id));
+      for (const id of selected) {
+        for (const dep of byId.get(id).depends_on) {
+          if (selected.size < live.length + 8 && byId.has(dep)) selected.add(dep);
+        }
+      }
+    }
+    const history = $('history');
+    history.textContent = ui.history ? '聚焦当前' : '全部历史';
+    history.setAttribute('aria-pressed', String(ui.history));
+    show(history, ui.history || selected.size < all.length);
+    show($('dispatch'), !!all.length);
+    const incoming = new Map(), out = new Map(), ready = [], layers = [], depth = new Map();
+    let missing = false, trimmed = false;
+    for (const id of selected) {
+      const parents = byId.get(id).depends_on.filter(parent => {
+        if (!byId.has(parent)) missing = true;
+        else if (!selected.has(parent)) trimmed = true;
+        return selected.has(parent);
+      });
+      incoming.set(id, parents.length);
+      if (!parents.length) ready.push(id);
+      for (const parent of parents) {
+        if (!out.has(parent)) out.set(parent, []);
+        out.get(parent).push(id);
+      }
+    }
+    for (const id of ready) {
+      const level = depth.get(id) || 0;
+      if (!layers[level]) layers[level] = [];
+      layers[level].push(id);
+      for (const child of out.get(id) || []) {
+        depth.set(child, Math.max(depth.get(child) || 0, level + 1));
+        incoming.set(child, incoming.get(child) - 1);
+        if (!incoming.get(child)) ready.push(child);
+      }
+    }
+    const cycle = ready.length !== selected.size;
+    if (cycle) layers.push([...selected].filter(id => incoming.get(id)));
+    const note = [cycle && '存在循环依赖，相关任务列在末列', missing && '部分前置任务未登记',
+      trimmed && '较早的前置任务已折叠', !live.length && !ui.history && '当前没有派工，展示最近完成的任务'];
+    function node(id) {
+      const t = byId.get(id);
+      return '<div class="node" data-id="' + esc(id) + '" data-tone="' + esc(t.tone) +
+        '"><div class="lineup"><span class="tid">' + esc(id) + '</span>' + badge(t.status_label,t.tone) +
+        '</div><strong>' + titleLink(id,t.title) + '</strong><div class="lineup muted">' +
+        esc([t.model_label, t.tier_label].filter(Boolean).join(' · ')) + jump(t) + '</div></div>';
+    }
+    const box = $('dag');
+    const html = '<svg aria-hidden="true"></svg>' +
+      layers.map(layer => '<div class="level">' + layer.map(node).join('') + '</div>').join('');
+    const edges = JSON.stringify([...out]);
+    if (box.__html !== html || box.edges !== edges) {
+      box.edges = edges;
+      box.links = out;
+      box.style.gridTemplateColumns = 'repeat(' + Math.max(1,layers.length) + ',minmax(0,1fr))';
+      box.style.minWidth = Math.max(0,layers.length * 181 - 20) + 'px';
+      patch(box, html);
+      drawGraph();
+    }
+    $('graph-note').textContent = note.filter(Boolean).join(' · ');
+  }
+  function drawGraph() {
+    const box = $('dag');
+    if (!box.offsetWidth || !box.links) return;
+    const nodes = new Map([...box.querySelectorAll('.node')].map(n => [n.dataset.id,n]));
+    const svg = box.querySelector('svg');
+    svg.setAttribute('width', box.clientWidth);
+    svg.setAttribute('height', box.clientHeight);
+    const lines = [];
+    box.links.forEach((targets, parent) => {
+      const a = nodes.get(parent);
+      for (const id of targets) {
+        const b = nodes.get(id);
+        const x = a.offsetLeft + a.offsetWidth, y = a.offsetTop + a.offsetHeight/2;
+        const end = b.offsetLeft - 2, z = b.offsetTop + b.offsetHeight/2;
+        if (end <= x) continue;
+        const mid = (x + end) / 2;
+        const curve = end-x < 50 ? 'C'+mid+','+y+' '+mid+','+z+' '+end+','+z :
+          'C'+(x+16)+','+y+' '+x+',2 '+(x+16)+',2 H'+(end-16)+' C'+end+',2 '+(end-16)+','+z+' '+end+','+z;
+        lines.push('<path d="M'+x+','+y+curve+' m-4,-3 l4,3 -4,3"/>');
+      }
+    });
+    patch(svg, lines.join(''));
+  }
+  new ResizeObserver(drawGraph).observe($('dag'));
+  $('history').onclick = () => { ui.history = !ui.history; renderGraph(ui.data); };
+  document.querySelectorAll('[data-page]').forEach(b => {
+    b.onclick = () => {
+      if (ui.page === b.dataset.page) return;
+      ui.page = b.dataset.page;
+      render();
+      window.scrollTo(0,0);
+    };
+  });
+  function renderTower(d) {
+    const overview = ui.page === 'overview' && d.initialized && !!d.pulse;
+    document.querySelectorAll('[data-page]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.page === ui.page)));
+    show($('task-list'), !overview);
+    show($('overview'), overview);
+    show($('pulse'), overview);
+    if (!overview) return;
+    patch($('pulse'), heroHtml(d));
+    renderGoal(d);
+    renderGraph(d);
+    renderFloor(d);
+    renderRisks(d.risks);
+    renderHealth(d.health);
+    const explaining = $('efficiency').querySelector('details[open]');
+    patch($('efficiency'), efficiencyHtml(d.efficiency));
+    if (explaining) $('efficiency').querySelector('details').open = true;
+  }
+
   function renderList() {
     var d = ui.data;
     if (!d) return;
     if (!ui.prefKey) loadPrefs(d.repo.name);
     if ($('repo').textContent !== d.repo.name) $('repo').textContent = d.repo.name;
     var asks = renderAsks(d);
+    renderTower(d);
     document.title = (asks.waiting ? '(' + asks.waiting + ') ' : '') + d.repo.name + ' · 任务看板';
     var integ = d.integration || {};
     patch($('integ-slot'), !integ.label ? '' : integ.tone === 'todo'
@@ -2505,11 +3090,21 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
   function poll() {
     var started = Date.now(), route = ui.route, seq = ++ui.seq;
     var inTask = route.view === 'task';
-    fetch(inTask ? 'api/task/' + encodeURIComponent(route.id) : 'api/state', { cache: 'no-store' }).then(function (res) {
+    var headers = !inTask && ui.etag ? { 'If-None-Match': ui.etag } : {};
+    var etag;
+    fetch(inTask ? 'api/task/' + encodeURIComponent(route.id) : 'api/state', { cache: 'no-store', headers: headers }).then(function (res) {
+      if (res.status === 304) return null;
+      etag = res.headers.get('ETag');
       if (!res.ok && !(inTask && res.status === 404)) throw new Error('HTTP ' + res.status);
       return res.json();
     }).then(function (d) {
       if (seq !== ui.seq) return;
+      if (!d) {
+        if (ui.fails) setLive(true);
+        ui.fails = 0;
+        schedule(document.hidden ? 10000 : 2000);
+        return;
+      }
       var server = Date.parse(d.now);
       if (!isNaN(server)) ui.skew = (started + Date.now()) / 2 - server;
       ui.fails = 0;
@@ -2528,6 +3123,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
         else if (d.ok) ui.detail = d;
       } else {
         ui.problem = d.ok ? '' : (d.error || '账本暂时读不出来，稍后自动重试');
+        ui.etag = d.ok && ui.uiVersion === d.ui_version ? etag : null;
         if (d.ok || !ui.data) ui.data = d;  /* keep the last good view while the ledger is unreadable */
       }
       setLive(true);
@@ -2605,6 +3201,7 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
         savePrefs();
         render();
       } else if ((key = el.getAttribute('data-open-fold'))) {
+        ui.page = 'tasks';
         ui.prefs.folds[key] = 1;
         savePrefs();
         render();
@@ -2644,6 +3241,157 @@ a.row:focus-visible { outline-offset: -2px; border-radius: var(--r-in); }
 # ---- HTTP server --------------------------------------------------------------------------------
 
 
+def _health_result(data):
+    """Normalise published metrics or the optional AutoPilot patrol daily report."""
+    if not isinstance(data, dict):
+        raise ValueError()
+    alerts = data.get("alerts", [])
+    metrics = data.get("metrics", [])
+    status = data.get("status")
+    if "status" not in data and "alerts" in data:
+        status = "warn" if alerts else "ok"
+        labels = {"enabled": "已开启", "starts": "今日启动", "pending_first": "待首次分析",
+                  "skipped_no_logs": "缺少日志跳过", "recorded_evidence_errors": "证据采集异常"}
+        daily = data.get("daily") or {}
+        if not isinstance(daily, dict):
+            raise ValueError()
+        metrics = []
+        for key, value in daily.items():
+            if isinstance(value, list):
+                metrics.append(dict(label=key, value=f"{len(value)} 条"))
+            elif isinstance(value, dict):
+                for sub, number in value.items():
+                    if isinstance(number, (int, float, bool)) or sub in labels or sub == "说明":
+                        metrics.append(dict(label=f"{key} · {labels.get(sub, sub)}", value=number))
+            else:
+                metrics.append(dict(label=key, value=value))
+    if status not in ("ok", "warn", "error") or not isinstance(alerts, list) or not isinstance(metrics, list):
+        raise ValueError()
+    rows = []
+    for row in metrics:
+        if not isinstance(row, dict) or not row.get("label") or "value" not in row:
+            raise ValueError()
+        value = row["value"]
+        if isinstance(value, bool):
+            value = "是" if value else "否"
+        rows.append(dict(label=str(row["label"]), value=value, hint=row.get("hint"), tone=row.get("tone")))
+    messages = [str(a.get("message") or a.get("title") or a.get("detail") or "未说明的告警")
+                if isinstance(a, dict) else str(a) for a in alerts]
+    return dict(status=status, headline=data.get("headline"), metrics=rows, alerts=messages,
+                updated_at=data.get("updated_at") or data.get("at") or ctl.utc_now())
+
+
+def _probe_output(proc, timeout, cancelled):
+    """Bound both elapsed time and captured output, including commands that spawn children."""
+    deadline = time.monotonic() + timeout
+    raw = bytearray()
+    with selectors.DefaultSelector() as poller:
+        poller.register(proc.stdout, selectors.EVENT_READ)
+        while poller.get_map() or proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cancelled and cancelled.is_set()):
+                raise subprocess.TimeoutExpired("health", timeout)
+            if not poller.select(min(remaining, 0.2)):
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                poller.unregister(proc.stdout)
+                continue
+            raw.extend(chunk)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("probe output exceeds 1 MiB")
+    return raw
+
+
+def _sample_health(config, cancelled=None):
+    """Only a trusted local CLI config can supply a command. Never return its command or stderr."""
+    try:
+        with subprocess.Popen(config["cmd"], shell=True, cwd=config.get("cwd"), start_new_session=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                raw = _probe_output(proc, config.get("timeout", 15), cancelled)
+            except Exception:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+            if proc.returncode:
+                raise OSError()
+            result = _health_result(json.loads(raw.decode("utf-8")))
+            json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            return result
+    except subprocess.TimeoutExpired:
+        message = "探针超时，请检查服务或调整超时时间"
+    except (ValueError, TypeError, RecursionError):
+        message = "探针返回的数据格式有误，请检查输出"
+    except Exception:
+        message = "探针执行失败，请检查命令和工作目录"
+    return dict(status="error", headline=message, metrics=[], alerts=[], updated_at=ctl.utc_now(), failed=True)
+
+
+class HealthSampler:
+    """One independent sampler per board. Refreshes coalesce and obsolete results are discarded."""
+
+    def __init__(self, changed):
+        self.changed = changed
+        self.lock = threading.Condition()
+        self.config = self.result = None
+        self.due = 0.0
+        self.busy = self.stopped = False
+        self.cancelled = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def configure(self, config):
+        with self.lock:
+            if config != self.config:
+                self.cancelled.set()
+                self.cancelled = threading.Event()
+                self.config = config
+                self.result = None
+                self.due = 0.0
+                self.lock.notify()
+            if config:
+                return dict(self.result or {}, label=config.get("label") or "线上健康",
+                            refreshing=self.busy or not self.due)
+
+    def refresh(self):
+        with self.lock:
+            if not self.config:
+                return False
+            if not self.busy:
+                self.due = 0.0
+                self.lock.notify()
+            return True
+
+    def close(self):
+        with self.lock:
+            self.stopped = True
+            self.cancelled.set()
+            self.lock.notify()
+        self.thread.join(timeout=1)
+
+    def run(self):
+        while True:
+            with self.lock:
+                if self.stopped:
+                    return
+                config = self.config
+                delay = self.due - time.monotonic()
+                if not config or delay > 0:
+                    self.lock.wait(delay if config else None)
+                    continue
+                self.busy = True
+                cancelled = self.cancelled
+            self.changed.set()
+            sample = _sample_health(config, cancelled)
+            with self.lock:
+                self.busy = False
+                if config is self.config:
+                    self.result = sample
+                    self.due = time.monotonic() + max(1, config.get("interval", 60))
+            self.changed.set()
+
+
 class BoardServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -2653,28 +3401,135 @@ class BoardServer(http.server.ThreadingHTTPServer):
         self.common_dir = common_dir
         self.fallback_cwd = fallback_cwd
         self._stat_cache: Dict[str, Any] = {}
-        self._cache_lock = threading.Lock()
-        self._cached: Optional[Tuple[float, bytes]] = None
+        self._cache_lock = threading.Condition()
+        self._cached = None
+        self._refresh_needed = True
+        self._active_until = 0.0
+        self._worktree_wake = threading.Event()
+        self._closed = threading.Event()
+        self._changed = threading.Event()
+        self._health = HealthSampler(self._changed)
+        self._diffs = {}
         self._detail_lock = threading.Lock()
         self._detail_cached: Dict[str, Tuple[float, int, bytes]] = {}
         self.land_lock = threading.Lock()  # one landing at a time from this board, however fast the clicks
 
-    def state_bytes(self) -> bytes:
+        for collect in (self._watch_state, self._watch_worktrees):
+            threading.Thread(target=collect, daemon=True).start()
+
+    def server_close(self):
+        self._closed.set()
+        self._changed.set()
+        self._worktree_wake.set()
+        self._health.close()
+        super().server_close()
+
+    def _note_visit(self):
         with self._cache_lock:
-            if self._cached and time.monotonic() - self._cached[0] < STATE_CACHE_SECONDS:
-                return self._cached[1]
+            now = time.monotonic()
+            resume = now >= self._active_until
+            self._active_until = now + VIEWER_IDLE_SECONDS
+            if resume:
+                self._refresh_needed = True
+                self._worktree_wake.set()
+                self._changed.set()
+
+    def _stamp(self):
+        try:
+            st = ctl.ledger_path_for(self.common_dir).stat()
+            return st.st_ino, st.st_mtime_ns
+        except OSError:
+            return None
+
+    def request_health_refresh(self):
+        # A just-cleared probe must not be launched from the previous dashboard snapshot.
+        try:
+            config = ctl.load_ledger(self.common_dir).get("health_probe")
+        except ctl.OrchError:
+            config = None
+        self._health.configure(config)
+        return self._health.refresh()
+
+    def _watch_worktrees(self):
+        delay = None
+        need_reset = False
+        while not self._closed.is_set():
+            was_idle = delay is None
+            woken = self._worktree_wake.wait(delay)
+            self._worktree_wake.clear()
+            if self._closed.is_set():
+                return
+            if time.monotonic() >= self._active_until:
+                delay = None
+                continue
+            if was_idle or woken:
+                need_reset = need_reset or was_idle
+            delay = WORKTREE_SAMPLE_SECONDS
             try:
-                state = build_state(self.common_dir, self.fallback_cwd, self._stat_cache)
-            except Exception as exc:  # keep the board up; the page shows a gentle notice and retries
+                paths = set(_workspace_paths(ctl.load_ledger(self.common_dir)["tasks"]))
+                fresh = {}
+                for path in paths:
+                    if self._closed.is_set():
+                        return
+                    if time.monotonic() >= self._active_until:
+                        break
+                    fresh[path] = _observe_worktree(path, self._diffs.get(path), resuming=need_reset)
+                if len(fresh) == len(paths):
+                    need_reset = False
+                    if fresh != self._diffs:
+                        self._diffs = fresh
+                        self._changed.set()
+            except Exception:
+                pass
+
+    def _watch_state(self):
+        # Git, including the legacy integration/deploy queries, stays off the HTTP thread.
+        config_stamp = config = None
+        while not self._closed.is_set():
+            self._changed.clear()
+            stamp = self._stamp()
+            try:
+                if stamp != config_stamp:
+                    config = ctl.load_ledger(self.common_dir).get("health_probe") if stamp else None
+                    config_stamp = stamp
+                health = self._health.configure(config)
+                # Config changes (especially --clear) still reach the independent probe while idle.
+                if time.monotonic() >= self._active_until:
+                    self._changed.wait(POLL_INTERVAL_MS / 1000)
+                    continue
+                state = build_state(self.common_dir, self.fallback_cwd, self._stat_cache,
+                                    diffs=self._diffs, health=health)
+                state["ui_version"] = UI_VERSION
+                # Server time is transport metadata, not a change to the board.
+                body = json.dumps({k: v for k, v in state.items() if k != "now"}, ensure_ascii=False).encode()
+            except Exception as exc:
                 state = _empty_state(self.common_dir, ctl.utc_now())
-                state.update({"ok": False, "initialized": True, "error": "账本暂时读不出来，稍后自动重试", "error_detail": str(exc)})
-            state["ui_version"] = UI_VERSION
-            body = json.dumps(state, ensure_ascii=False).encode("utf-8")
-            self._cached = (time.monotonic(), body)
-            return body
+                state.pop("now")
+                state.update(ok=False, initialized=True, error="账本暂时读不出来，稍后自动重试", error_detail=str(exc))
+                body = json.dumps(state).encode()
+            if stamp != self._stamp():
+                continue
+            etag = 'W/"' + hashlib.sha256(body).hexdigest() + '"'
+            with self._cache_lock:
+                self._cached = (stamp, etag, body)
+                self._refresh_needed = False
+                self._cache_lock.notify_all()
+            self._changed.wait(POLL_INTERVAL_MS / 1000)
+
+    def snapshot(self):
+        self._note_visit()
+        with self._cache_lock:
+            def current():
+                return not self._refresh_needed and self._cached and self._cached[0] == self._stamp()
+            if not current():
+                self._changed.set()
+                # Slow refresh: keep serving the previous body with its original ETag.
+                self._cache_lock.wait_for(current, timeout=0.5)
+            return self._cached[1:] if self._cached else None
 
     def task_bytes(self, task_id: str) -> Tuple[int, bytes]:
         """(HTTP status, body) for one task; its own lock so slow git never stalls the board."""
+        self._note_visit()
         with self._detail_lock:
             hit = self._detail_cached.get(task_id)
             if hit and time.monotonic() - hit[0] < STATE_CACHE_SECONDS:
@@ -2698,9 +3553,10 @@ class BoardServer(http.server.ThreadingHTTPServer):
             return status, body
 
     def forget_cached(self) -> None:
-        """After a write: the next poll must show it, not a copy from just before."""
+        """Refresh after a write, retaining the last snapshot only as a timeout fallback."""
         with self._cache_lock:
-            self._cached = None
+            self._refresh_needed = True
+            self._changed.set()
         with self._detail_lock:
             self._detail_cached.clear()
 
@@ -2711,10 +3567,13 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - quiet by design
         return
 
-    def _send(self, status: int, content_type: str, body: bytes, head_only: bool = False) -> None:
+    def _send(self, status: int, content_type: str, body: bytes, head_only: bool = False, etag=None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        if etag:
+            self.send_header("ETag", etag)
+        if status != 304:
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
@@ -2730,7 +3589,16 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
                 body = {"ok": True, "pid": os.getpid(), "common_dir": str(self.server.common_dir)}  # type: ignore[attr-defined]
                 self._send(200, "application/json; charset=utf-8", json.dumps(body).encode("utf-8"), head_only)
             elif path == "/api/state":
-                self._send(200, "application/json; charset=utf-8", self.server.state_bytes(), head_only)  # type: ignore[attr-defined]
+                snapshot = self.server.snapshot()
+                if snapshot is None:
+                    self._send(503, "application/json", b'{"ok":false}', head_only)
+                    return
+                etag, body = snapshot
+                if self.headers.get("If-None-Match") == etag:
+                    self._send(304, "application/json", b"", True, etag)
+                else:
+                    body = body[:-1] + b', "now": "' + ctl.utc_now().encode() + b'"}'
+                    self._send(200, "application/json; charset=utf-8", body, head_only, etag)
             elif path.startswith("/api/task/") and len(path) > len("/api/task/"):
                 task_id = urllib.parse.unquote(path[len("/api/task/") :])
                 status, body = self.server.task_bytes(task_id)  # type: ignore[attr-defined]
@@ -2849,6 +3717,14 @@ class BoardHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         match = ANSWER_PATH.match(path)
         try:
+            if path == "/api/health/refresh":
+                if not self._from_this_page():
+                    self._json(403, {"ok": False, "error": "forbidden"})
+                elif not self.server.request_health_refresh():
+                    self._json(404, {"ok": False, "error": "未配置健康探针"})
+                else:
+                    self._json(202, {"ok": True})
+                return
             if path == HANDOFF_RETRY_PATH:
                 status, payload = self._handoff_retry()
                 self._json(status, payload)

@@ -267,13 +267,30 @@ def load_ledger(common_dir: pathlib.Path) -> Dict[str, Any]:
         raise OrchError(f"cannot read ledger {path}: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
         raise OrchError(f"unsupported ledger schema in {path}")
+    _project_defaults(data)
     return data
 
 
-def save_ledger(common_dir: pathlib.Path, data: Dict[str, Any]) -> None:
+def _project_defaults(data: Dict[str, Any]) -> None:
+    """Upgrade in memory only. Reading an old ledger must never count as activity."""
+    data.setdefault("goal", {"title": "", "summary": "", "updated_at": None})
+    data.setdefault("milestones", [])
+    data.setdefault("risks", [])
+    data.setdefault("health_probe", None)
+    pulse = data.setdefault("pulse", {})
+    pulse.setdefault("mode", "advancing")
+    for key in ("headline", "next_step", "runway_until", "next_human_gate", "last_event"):
+        pulse.setdefault(key, "")
+    pulse.setdefault("updated_at", None)
+    pulse.setdefault("last_activity_at", data.get("updated_at"))
+
+
+def save_ledger(common_dir: pathlib.Path, data: Dict[str, Any], event: str = "更新项目记录") -> None:
     path = ledger_path_for(common_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _project_defaults(data)
     data["updated_at"] = utc_now()
+    data["pulse"].update(last_activity_at=data["updated_at"], last_event=_clean_text(event, 96))
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=str(path.parent), prefix=".ledger.", suffix=".tmp", delete=False
     ) as tmp:
@@ -1376,6 +1393,12 @@ def _unanswered_ids(ledger: Dict[str, Any]) -> List[str]:
     return [view["id"] for view in normalize_attention(ledger) if view["status"] == "pending"]
 
 
+def _resume_after_decision(ledger: Dict[str, Any]) -> None:
+    # The last answer removes this gate, but only the board's activity checks can show progress.
+    if ledger["pulse"]["mode"] == "waiting_user" and not _unanswered_ids(ledger):
+        ledger["pulse"].update(mode="advancing", updated_at=utc_now())
+
+
 def _unread_answers(ledger: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [v for v in normalize_attention(ledger) if v["status"] == "answered" and not v["acknowledged"]]
 
@@ -1413,7 +1436,8 @@ def answer_attention(common_dir: pathlib.Path, item_id: str, chosen: Optional[st
                 "acknowledged": False,
             }
         )
-        save_ledger(common_dir, ledger)
+        _resume_after_decision(ledger)
+        save_ledger(common_dir, ledger, f"已答复拍板事项 {item['id']}")
         return attention_view(item)
 
 
@@ -1433,7 +1457,7 @@ def take_answers(common_dir: pathlib.Path, ack: bool) -> List[Dict[str, Any]]:
             # just what the control plane acts on; the question's full record stays in the ledger
             answers.append({key: view[key] for key in ("id", "task_id", "title", "chosen", "chosen_label", "note", "answered_at")})
         if ack and answers:
-            save_ledger(common_dir, ledger)
+            save_ledger(common_dir, ledger, "主控已取走答复")
         return answers
 
 
@@ -1547,7 +1571,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
                 staging_wt = ensure_staging_worktree(home_wt, common_dir, existing["staging_branch"])
                 existing["staging_wt"] = str(staging_wt)
                 _apply_init_meta(existing, args)
-                save_ledger(common_dir, existing)
+                save_ledger(common_dir, existing, "更新项目设置")
                 drift = home_drift(existing, home_wt)
                 return {
                     "already_initialized": True,
@@ -1627,7 +1651,7 @@ def cmd_init(args: argparse.Namespace) -> Dict[str, Any]:
             "attention": [],
         }
         _apply_init_meta(ledger, args)
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "初始化项目")
         return {
             "already_initialized": False,
             "context": context,
@@ -1748,6 +1772,7 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
         "deploy": {k: v for k, v in deploy.items() if not k.endswith("_full") and k != "undeployed_commits"} if deploy else None,
         "watcher": watcher_status(common_dir),
         "tasks": task_views,
+        **{key: ledger[key] for key in ("goal", "pulse", "milestones", "risks")},
         # decisions still open: waiting for the user, or answered and not picked up yet
         "attention": [view for view in normalize_attention(ledger) if view["status"] != "resolved"],
         "untracked_worktrees": untracked_wts,
@@ -1851,7 +1876,7 @@ def cmd_task_add(args: argparse.Namespace) -> Dict[str, Any]:
         ):
             _set_step_status(task["steps"][0], "in_progress", now)
         ledger["tasks"].append(task)
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"新增任务 {task['id']}")
         return {"task": task, "disjoint": len(overlaps) == 0, "overlaps": overlaps}
 
 
@@ -1864,6 +1889,10 @@ def cmd_task_update(args: argparse.Namespace) -> Dict[str, Any]:
         if args.phase is not None and args.phase != task.get("phase"):
             ensure_steps(task)
             task["phase"] = args.phase
+            if args.phase in ("done", "merged"):
+                task["finished_at"] = now
+            else:
+                task.pop("finished_at", None)
             advance_steps_for_phase(task, args.phase, now)
             if args.phase != "queued" and not task.get("started_at"):
                 task["started_at"] = now
@@ -1904,7 +1933,7 @@ def cmd_task_update(args: argparse.Namespace) -> Dict[str, Any]:
         if args.clear_deltas:
             task["deltas"] = []
         task["updated_at"] = now
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"更新任务 {task['id']}")
         overlaps = find_overlaps(ledger["tasks"], task.get("write_set") or [], exclude_task_id=task["id"])
         return {"task": task, "disjoint": len(overlaps) == 0, "overlaps": overlaps}
 
@@ -1930,7 +1959,7 @@ def cmd_task_delta(args: argparse.Namespace) -> Dict[str, Any]:
                     existing.append(norm)
             task["write_set"] = existing
         task["updated_at"] = utc_now()
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"追加要求 {task['id']}")
         overlaps = find_overlaps(ledger["tasks"], task.get("write_set") or [], exclude_task_id=task["id"])
         return {
             "task_id": task["id"],
@@ -2048,7 +2077,7 @@ def cmd_sync_worker(args: argparse.Namespace) -> Dict[str, Any]:
             if task.get("phase") != "queued" and not task.get("started_at"):
                 task["started_at"] = now
             task["updated_at"] = now
-            save_ledger(common_dir, ledger)
+            save_ledger(common_dir, ledger, f"同步工作树 {task['id']}")
 
         return {
             "synced": True,
@@ -2262,7 +2291,7 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> Dict[str, Any]:
             force=args.force,
             explicit_worktree=args.worktree,
         )
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"清理工作树 {task['id']}")
         return {"task_id": task["id"], **outcome}
 
 
@@ -2445,13 +2474,13 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         if expanded_write_set:
             result["expanded_write_set"] = expanded_write_set
         # the merge itself is done and stays done; laying it onto the home worktree may have to wait
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"合入任务 {task['id']}")
         do_auto_handoff = args.auto_handoff
         if do_auto_handoff is None:
             do_auto_handoff = ledger.get("land_mode", "working-tree") != "ship"
         if do_auto_handoff:
             result["auto_handoff"] = try_land(ledger, home_wt)
-            save_ledger(common_dir, ledger)
+            save_ledger(common_dir, ledger, f"合入任务 {task['id']}")
         if getattr(args, "cleanup_worktree", False) and source_kind == "worktree":
             result["worktree_cleanup"] = _remove_task_worktree(
                 ledger,
@@ -2461,7 +2490,7 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
                 expected_patch_sha256=patch_sha256,
                 explicit_worktree=source,
             )
-            save_ledger(common_dir, ledger)
+            save_ledger(common_dir, ledger, f"合入任务 {task['id']}")
         return result
 
 
@@ -2507,7 +2536,7 @@ def cmd_handoff(args: argparse.Namespace) -> Dict[str, Any]:
             }
 
         landing = land_increment(ledger, home_wt, force=args.force)
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "检查落回主目录的结果")
         landing.update(
             {
                 "mode": "working-tree",
@@ -2580,10 +2609,10 @@ def cmd_revert(args: argparse.Namespace) -> Dict[str, Any]:
             "was_landed": was_landed,
             "reverted_files": task.get("merged_files") or [],
         }
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"撤回任务 {task['id']}")
         if args.auto_handoff:
             result["auto_handoff"] = try_land(ledger, home_wt)
-            save_ledger(common_dir, ledger)
+            save_ledger(common_dir, ledger, f"撤回任务 {task['id']}")
         return result
 
 
@@ -2608,7 +2637,7 @@ def cmd_deploy_claim(args: argparse.Namespace) -> Dict[str, Any]:
         stale_lease = ledger.get("deploy_lease")
         if stale_lease and active_deploy_lease(ledger, now_dt) is None:
             ledger["deploy_lease"] = None
-            save_ledger(common_dir, ledger)
+            save_ledger(common_dir, ledger, "清除过期部署租约")
         overview = deploy_overview(ledger, home_wt)
         active = overview.get("active_lease")
         if active:
@@ -2649,7 +2678,7 @@ def cmd_deploy_claim(args: argparse.Namespace) -> Dict[str, Any]:
         }
         ledger["deploy_lease"] = lease
         ledger["deploy_target"] = target
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "开始部署")
         return {
             "claimed": True,
             "lease": lease,
@@ -2685,7 +2714,7 @@ def cmd_deploy_finish(args: argparse.Namespace) -> Dict[str, Any]:
         ledger["deploy_target"] = lease["target"]
         ledger["deploy_lease"] = None
         ledger["last_deploy_error"] = None
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "部署完成")
         overview = deploy_overview(ledger, home_wt)
         return {
             "finished": True,
@@ -2718,7 +2747,7 @@ def cmd_deploy_fail(args: argparse.Namespace) -> Dict[str, Any]:
         }
         ledger["deploy_lease"] = None
         ledger["last_deploy_error"] = err
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "部署失败")
         return {"released": True, "lease_id": args.lease_id, "last_deploy_error": err}
 
 
@@ -2750,7 +2779,7 @@ def cmd_ship_mark(args: argparse.Namespace) -> Dict[str, Any]:
         if args.remote_sha:
             ledger["shipped_remote_sha"] = args.remote_sha
         ledger["land_blocked"] = None
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "登记推送结果")
         return {
             "shipped": True,
             "sha": sha[:12],
@@ -2781,7 +2810,7 @@ def cmd_deploy_mark(args: argparse.Namespace) -> Dict[str, Any]:
         ledger["deploy_lease"] = None
         if target is not None:
             ledger["deploy_target"] = target or None
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, "登记部署结果")
         view = deploy_overview(ledger, home_wt)
         view.pop("undeployed_commits")
         view["marked"] = True
@@ -2871,7 +2900,8 @@ def cmd_step(args: argparse.Namespace) -> Dict[str, Any]:
             task["note"] = _clean_text(args.note, MAX_STEP_DETAIL) or None
             task["note_at"] = now
         task["updated_at"] = now
-        save_ledger(common_dir, ledger)
+        detail = args.note or args.detail or (touched or {}).get("label", "进度说明")
+        save_ledger(common_dir, ledger, f"更新进度 {task['id']} · {detail}")
         return {
             "task_id": task["id"],
             "phase": task.get("phase"),
@@ -2932,7 +2962,7 @@ def cmd_agent_add(args: argparse.Namespace) -> Dict[str, Any]:
         }
         agents.append(agent)
         task["updated_at"] = now
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"派出成员 {task['id']} · {agent['id']}")
         return {"task_id": task["id"], "phase": task.get("phase"), "agent": agent, "agents": normalize_agents(task)}
 
 
@@ -2978,7 +3008,9 @@ def cmd_agent_update(args: argparse.Namespace) -> Dict[str, Any]:
         agent.pop("derived", None)  # explicitly maintained from now on
         agent["updated_at"] = now
         task["updated_at"] = now
-        save_ledger(common_dir, ledger)
+        progress = {"approved": "复核通过", "changes_requested": "复核要求返修", "failed": "执行失败",
+                    "cancelled": "已取消", "done": "执行完成", "running": "更新成员进度"}
+        save_ledger(common_dir, ledger, f"{task['id']} · {progress[agent['status']]} · {agent['id']}")
         return {"task_id": task["id"], "phase": task.get("phase"), "agent": agent, "agents": normalize_agents(task)}
 
 
@@ -3049,7 +3081,7 @@ def cmd_ask(args: argparse.Namespace) -> Dict[str, Any]:
         resolved = [i for i in items if attention_view(i)["status"] == "resolved"]
         for old in resolved[: max(0, len(resolved) - MAX_RESOLVED_ATTENTION_KEPT)]:
             items.remove(old)
-        save_ledger(common_dir, ledger)
+        save_ledger(common_dir, ledger, f"提交拍板事项 {item['id']}")
         return {"item": attention_view(item), "updated": reworded, "pending": _unanswered_ids(ledger)}
 
 
@@ -3074,7 +3106,8 @@ def cmd_attention_resolve(args: argparse.Namespace) -> Dict[str, Any]:
         item["status"] = "resolved"
         item["acknowledged"] = True
         item["answered_at"] = before["answered_at"] or utc_now()
-        save_ledger(common_dir, ledger)
+        _resume_after_decision(ledger)
+        save_ledger(common_dir, ledger, f"已处理拍板事项 {item['id']}")
         return {
             "item": attention_view(item),
             "already_resolved": before["status"] == "resolved",
@@ -3165,6 +3198,124 @@ def load_ui_module():
     return module
 
 
+PROJECT_EVENTS = {
+    "goal-set": "更新项目目标", "pulse-set": "更新推进计划",
+    "milestone-add": "新增里程碑", "milestone-update": "更新里程碑", "milestone-remove": "移除里程碑",
+    "risk-add": "登记风险", "risk-update": "更新风险", "risk-resolve": "解决风险",
+    "health-config": "更新健康探针",
+}
+
+
+def cmd_project(args: argparse.Namespace) -> Dict[str, Any]:
+    """Partial updates share the task ledger's lock and atomic replacement."""
+    cwd, _, common = resolve_repo_paths(args.repo)
+    command = args.command
+    kind, action = command.split("-")
+    event = PROJECT_EVENTS[command]
+    with state_lock(common):
+        ledger = load_ledger(common)
+        now = utc_now()
+        if kind == "health":
+            config = None
+            if not args.clear:
+                path = pathlib.Path(args.cwd).expanduser().resolve() if args.cwd else home_worktree_from_ledger(ledger, cwd)
+                if not path.is_dir() or not args.cmd.strip() or min(args.interval, args.timeout) < 1:
+                    raise OrchError("请提供有效的目录、非空命令和正整数秒数")
+                config = dict(cmd=args.cmd, cwd=str(path), interval=args.interval, timeout=args.timeout,
+                              label=args.label.strip() or "线上健康")
+            ledger["health_probe"] = config
+            result = {"health_probe": config}
+        else:
+            if kind in ("pulse", "goal"):
+                item = ledger[kind]
+            else:
+                items = ledger[kind + "s"]
+                rid = args.id
+                if rid is None:
+                    used = {row["id"] for row in items}
+                    rid = next(kind[0].upper() + str(n) for n in range(1, len(items) + 2)
+                               if kind[0].upper() + str(n) not in used)
+                item = next((row for row in items if row["id"] == rid), None)
+                if action == "add":
+                    if item or not rid.strip():
+                        raise OrchError(f"编号重复或为空：{rid}")
+                    item = {"id": rid}
+                    if kind == "milestone":
+                        item.update(track="主线", status="planned", task_ids=[], note="")
+                    else:
+                        item.update(severity="medium", kind="followup", task_id=None, detail="", disposal="",
+                                    status="deferred" if args.kind == "deferred" else "open", created_at=now)
+                    items.append(item)
+                elif item is None:
+                    raise OrchError(f"找不到记录：{rid}")
+                if action == "remove":
+                    items.remove(item)
+                elif action == "resolve":
+                    item["status"] = "resolved"
+                event += " " + rid
+
+            changes = {key: value.strip() if isinstance(value, str) else value
+                       for key, value in vars(args).items()
+                       if key not in ("command", "func", "repo", "json", "id") and value is not None}
+            if not changes and action in ("set", "update"):
+                raise OrchError("请指定要更新的内容")
+            if any(not changes.get(k, True) for k in ("track", "title")):
+                raise OrchError("标题和轨道不能为空")
+            if "task_ids" in changes:
+                changes["task_ids"] = list(dict.fromkeys(changes["task_ids"]))
+                for tid in changes["task_ids"]:
+                    get_task(ledger, tid)
+            if changes.get("task_id"):
+                get_task(ledger, changes["task_id"])
+            if action != "remove":
+                item.update(changes, updated_at=now)
+            result = {kind: item}
+        save_ledger(common, ledger, event)
+        return result
+
+
+def _project_commands(sub) -> None:
+    for name, help_text in PROJECT_EVENTS.items():
+        parser = sub.add_parser(name, help=help_text)
+        parser.set_defaults(func=cmd_project)
+        kind, action = name.split("-")
+        if kind == "health":
+            source = parser.add_mutually_exclusive_group(required=True)
+            source.add_argument("--cmd", help="可信的只读命令，标准输出为 JSON")
+            source.add_argument("--clear", action="store_true")
+            parser.add_argument("--cwd")
+            parser.add_argument("--interval", type=int, default=60)
+            parser.add_argument("--timeout", type=int, default=15)
+            parser.add_argument("--label", default="线上健康")
+        elif kind == "pulse":
+            parser.add_argument("--mode", choices=("advancing", "waiting_user", "milestone_done", "paused"))
+            for flag in ("headline", "next-step", "runway-until", "next-human-gate"):
+                parser.add_argument("--" + flag)
+        elif kind == "goal":
+            parser.add_argument("--title")
+            parser.add_argument("--summary")
+        else:
+            parser.add_argument("--id" if action == "add" else "id")
+            if action == "remove":
+                continue
+            if action == "resolve":
+                parser.add_argument("--disposal")
+                continue
+            parser.add_argument("--title", required=action == "add")
+            if kind == "milestone":
+                parser.add_argument("--track")
+                parser.add_argument("--status", choices=("planned", "in_progress", "done", "blocked"))
+                parser.add_argument("--task-ids", nargs="*")
+                parser.add_argument("--note")
+            else:
+                parser.add_argument("--severity", choices=("high", "medium", "low"))
+                parser.add_argument("--kind", choices=("escalation", "deferred", "blocker", "followup"))
+                parser.add_argument("--status", choices=("open", "deferred", "resolved"))
+                parser.add_argument("--task-id")
+                parser.add_argument("--detail")
+                parser.add_argument("--disposal")
+
+
 def cmd_serve(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     cur_wt, _, common_dir = resolve_repo_paths(args.repo)
     return load_ui_module().serve_command(args, common_dir=common_dir, cwd=cur_wt)
@@ -3240,6 +3391,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    _project_commands(sub)
     p_init = sub.add_parser("init", help="Initialize project-manager baseline snapshot, staging branch, and staging worktree.")
     p_init.add_argument("--base-ref", default=DEFAULT_BASE_REF)
     p_init.add_argument("--staging-branch", default=DEFAULT_STAGING_BRANCH)
