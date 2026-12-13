@@ -1,6 +1,6 @@
 # Reddit
 
-**通道**：`scripts/reddit.py`。它在用户已登录的 Chrome 里打开 Reddit 的普通网页，再从页面里取数据（OpenCLI 浏览器桥）。
+默认用 ego-lite。**备用通道**：`scripts/reddit.py`。它在用户已登录的 Chrome 里打开 Reddit 的普通网页，再从页面里取数据（OpenCLI 浏览器桥）。
 
 **为什么不用 `opencli reddit search/read/subreddit`**：这些命令走 Reddit 的 JSON 接口（`/search.json`、`/r/x/hot.json`、`/by_id`），
 在当前网络出口下一律返回 403 `SECURITY_BLOCK`（"blocked by network security"）。重新登录没用，被拦的是网络，不是账号。

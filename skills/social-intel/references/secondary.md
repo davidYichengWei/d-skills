@@ -1,6 +1,6 @@
 # 补充渠道：知乎、B站（以及其他）
 
-两者都通过 OpenCLI 借用户 Chrome 的登录态，均已登录。
+两者默认用 ego-lite。以下为 OpenCLI 备用方案，依赖 Chrome 的登录状态。
 
 **知乎的 `AUTH_REQUIRED` 经常是假警报**：并发请求或风控时也会弹登录墙，实际登录态没丢。处理顺序：
 1. `opencli auth status --site zhihu --full` 复核（约 4 秒，会真实请求一次个人信息）；

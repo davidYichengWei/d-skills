@@ -1,6 +1,6 @@
 # 抖音
 
-**通道**：OpenCLI，借用户 Chrome 里已登录的抖音会话（需要 Chrome 开着，OpenCLI 扩展已连接）。
+默认用 ego-lite。**备用通道**：OpenCLI，借用户 Chrome 里已登录的抖音会话（需要 Chrome 开着，OpenCLI 扩展已连接）。
 输出用 `slim.py` 过滤，否则视频播放地址会占满上下文。
 
 ```bash
