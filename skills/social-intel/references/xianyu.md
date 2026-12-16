@@ -31,4 +31,5 @@ MCP 等价工具：`search_items`、`item_view`（宿主加前缀，例如 `mcp_
 
 - 只读。上架、回消息、删除等运营动作交给 `goofish-*` 系列 skill，并且需要用户确认。
 - `auth_status` 失效时，让用户在终端运行 `goofish auth login --qr`，不要自己调 `auth_login`。
+- `goofish search items` / `item view` 默认拉起本机有头 Chrome（会弹窗）。**不要为了后台静默强加 `GOOFISH_HEADLESS=1`**，闲鱼会直接拦截为「非法访问」；需要全程后台查询时，改用 ego-lite 后台任务空间（真实有头浏览器）或 Docker 虚拟桌面沙箱（`GOOFISH_DESKTOP_SANDBOX=1`）。
 - 闲鱼上能看到的只是「能被交易的需求」，无法反映不愿付费的大众需求。

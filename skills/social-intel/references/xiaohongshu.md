@@ -1,6 +1,18 @@
 # 小红书
 
-**通道**：本机 xiaohongshu-mcp 服务（LaunchAgent `com.xiaohongshu.mcp`，端口 18060），登录的是用户的**研究号**。
+采用**双轨工作流**：先用官网「点点 ai」快速初筛与聚合正文，再用 `scripts/xhs.py` 深挖评论区、图文图片和原始链接。
+
+## 通道 A：官网「点点 ai」（快速初筛，首选第一步）
+
+- **入口**：`https://www.xiaohongshu.com/ai_chat`（走 ego-lite 后台任务空间，约 20–30 秒完成，不消耗 `xhs.py` 每日配额）。不要访问独立域名 `dots.ai`（网页端固定回复「请到小红书官网体验」）。
+- **操作要点**：
+  1. 每次新选题先点「新对话」（`button[aria-label="新对话"]`），避免旧对话串扰；
+  2. 回答生成后（出现 `button[aria-label="复制回答"]`），点击顶部 `参考小红书与全网N篇内容`（`.xhs-spark-source-header`）或行内引用胶囊（`.xhs-ai-sentence-quote`），即可从右侧参考抽屉（`.xhs-sq-source-card`）提取被引用笔记的作者、标题、大段正文原话、日期与获赞数。
+- **边界**：点点 ai 只给汇总与笔记正文片段，**没有评论区**，也没有直接的 `explore/<id>` 链接。拿到高频痛点和关键笔记标题后，挑最值得深挖的 2–3 条交给通道 B 看评论区原话。
+
+## 通道 B：`scripts/xhs.py`（深挖评论区、图文与原始链接）
+
+**底层**：本机 xiaohongshu-mcp 服务（LaunchAgent `com.xiaohongshu.mcp`，端口 18060），登录的是用户的**研究号**。
 **首选**用 skill 自带的精简脚本（任何 agent 都能用 shell 调用）：
 
 ```bash
@@ -32,7 +44,7 @@ $X detail <id> <token> [--replies] [--images /tmp/xhsimg]
 
 ## 坑
 
-- **不要在任何网页端登录这个研究号**：同一账号只允许一个网页会话，会把 MCP 挤下线。
+- **避免在多个网页端反复登录 `xiaohongshu-mcp` 同一个研究号**：同账号多端网页会话可能把 MCP 挤下线（如 `xhs.py` 突然掉登录优先排查这点）。
 - OpenCLI 的 `opencli xiaohongshu ...` 走的是用户 Chrome 里的会话，目前**没有登录**（会遇到登录墙），不要用。
 - 服务挂了：`launchctl kickstart -k gui/$(id -u)/com.xiaohongshu.mcp`；
   登录失效：让用户运行 `~/tools/xiaohongshu-mcp/xiaohongshu-login-darwin-arm64`，用研究号扫码。

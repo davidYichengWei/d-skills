@@ -20,12 +20,19 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 LINK = re.compile(r"https?://mp\.weixin\.qq\.com/s[^\s)\]>\"'（]*")
+PROGRESS_RE = re.compile(
+    r"(正在搜索|搜索资料|搜索中|正在检索|检索中|正在查找|查找中|正在联网|联网搜索|正在思考|思考中|正在整理|正在生成|正在为您|已深度思考)"
+)
 
 
 def run(args, timeout):
-    p = subprocess.run(["opencli", *args, "-f", "json"], capture_output=True, text=True, timeout=timeout)
+    try:
+        p = subprocess.run(["opencli", *args, "-f", "json"], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": {"code": "TIMEOUT", "message": f"opencli {' '.join(args[:2])} timed out after {timeout}s"}}
     try:
         return json.loads(p.stdout)
     except json.JSONDecodeError:
@@ -35,6 +42,94 @@ def run(args, timeout):
 def clean_link(u):
     u = u.replace("\\_", "_").replace("\\*", "*").replace("\\", "")
     return u.rstrip(".,;，。；")
+
+
+def extract_assistant_text(resp):
+    return next((m.get("Text", "") for m in reversed(resp.get("data") or []) if m.get("Role") == "Assistant"), "")
+
+
+def extract_links(text):
+    # Links rendered in 元宝's prose get mangled (e.g. "*" in Sogou-style signatures
+    # shows up as "_"), so prefer the verbatim copies we asked for in a code block.
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
+    source = "\n".join(blocks) if any(LINK.search(b) for b in blocks) else text.replace("\\_", "_")
+    links = []
+    for u in LINK.findall(source):
+        u = clean_link(u)
+        if u not in links:
+            links.append(u)
+    return links
+
+
+def has_closed_link_block(text):
+    if text.count("```") % 2 != 0:
+        return False
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
+    return any(LINK.search(b) for b in blocks)
+
+
+def strip_images(text):
+    return re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text).strip()
+
+
+def is_progress_text(text):
+    s = strip_images(text)
+    if not s:
+        return True
+    if LINK.search(s):
+        return False
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(s) <= 160 and PROGRESS_RE.search(s):
+        return True
+    return bool(lines) and all(len(ln) <= 100 and PROGRESS_RE.search(ln) for ln in lines)
+
+
+def needs_settle(text):
+    if is_progress_text(text):
+        return True
+    if text.count("```") % 2 != 0:
+        return True
+    if not has_closed_link_block(text):
+        return True
+    return False
+
+
+def wait_for_complete(initial_text, deadline_sec=150, interval_sec=4):
+    """OpenCLI's yuanbao ask stops after 6s of unchanged DOM text, which fires early
+    whenever 元宝 pauses on a loading spinner image or '正在搜索微信公众号…' banner.
+    Re-poll `yuanbao read` in background until the answer actually finishes."""
+    if not needs_settle(initial_text):
+        return initial_text
+
+    deadline = time.monotonic() + deadline_sec
+    prev = "" if is_progress_text(initial_text) else initial_text
+    best = prev
+    stable = 0
+
+    while time.monotonic() < deadline:
+        time.sleep(interval_sec)
+        r = run(["yuanbao", "read", "--window", "background"], timeout=30)
+        if not r.get("ok"):
+            continue
+        cur = extract_assistant_text(r)
+        if is_progress_text(cur):
+            stable = 0
+            continue
+        best = cur
+        if cur == prev:
+            stable += 1
+        else:
+            prev = cur
+            stable = 0
+            continue
+
+        if cur.count("```") % 2 == 0:
+            if has_closed_link_block(cur) and stable >= 1:
+                return cur
+            if stable >= 2:
+                return cur
+
+    return best or initial_text
 
 
 def main():
@@ -50,8 +145,8 @@ def main():
               f"原文链接（必须是 mp.weixin.qq.com 链接）。不要编造，找不到就少列。"
               f"最后，把全部原文链接按顺序原样放进一个 ``` 代码块里，每行一个，不要加任何其他字符。")
 
-    run(["yuanbao", "new"], timeout=60)
-    r = run(["yuanbao", "ask", prompt, "--timeout", "200"], timeout=260)
+    run(["yuanbao", "new", "--window", "background"], timeout=60)
+    r = run(["yuanbao", "ask", prompt, "--timeout", "200", "--window", "background"], timeout=260)
     if not r.get("ok"):
         err = r.get("error") or {}
         msg = f"{err.get('code', '')} {err.get('message', '')}".strip()
@@ -59,16 +154,8 @@ def main():
                 else "→ 稍后重试；或退回公众号后台（opencli weixin accounts/articles，注意限流）")
         sys.exit(f"ERROR: {msg}\n{hint}")
 
-    text = next((m.get("Text", "") for m in reversed(r.get("data") or []) if m.get("Role") == "Assistant"), "")
-    # Links rendered in 元宝's prose get mangled (e.g. "*" in Sogou-style signatures
-    # shows up as "_"), so prefer the verbatim copies we asked for in a code block.
-    blocks = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
-    source = "\n".join(blocks) if any(LINK.search(b) for b in blocks) else text.replace("\\_", "_")
-    links = []
-    for u in LINK.findall(source):
-        u = clean_link(u)
-        if u not in links:
-            links.append(u)
+    text = wait_for_complete(extract_assistant_text(r))
+    links = extract_links(text)
 
     if a.raw:
         print(text)
